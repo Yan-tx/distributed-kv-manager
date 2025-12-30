@@ -100,6 +100,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._block_size = int(bs)
         self._requests_need_load: dict[str, Any] = {}
         self._folders_with_meta: set[str] = set()
+        self._layer_map: dict[str, Any] = {}
 
         self._storage_path = self._resolve_dkv_path(vllm_config) or "/tmp/kvcache/v1"
         logger.info("[v1_engine] dkv_storage_path=%s", self._storage_path)
@@ -218,6 +219,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             logger.warning("[v1_engine] start_load_kv: attn_metadata is None")
 
         layers = getattr(forward_context, "no_compile_layers", {})
+        self._layer_map = layers
         for req in metadata.requests:
             if req.is_store:
                 continue
@@ -250,7 +252,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     try:
                         raw = self._v1_storage.download(rel_path)
                         if raw is not None:
-                            kv_cache = safetensors.torch.load(raw)["kv_cache"].cuda()
+                            kv_cache = safetensors.torch.load(raw)["kv_cache"]
                     except Exception:
                         kv_cache = None
 
@@ -262,16 +264,37 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     try:
                         kv_cache = safetensors.torch.load_file(filename)[
                             "kv_cache"
-                        ].cuda()
+                        ]
                     except Exception:
                         continue
 
-                _inject_kv_into_layer(
-                    kv_cache_layer,
-                    kv_cache,
-                    req.slot_mapping,
-                    attn_metadata,
-                )
+                if kv_cache.device != kv_cache_layer.device or kv_cache.dtype != kv_cache_layer.dtype:
+                    kv_cache = kv_cache.to(
+                        device=kv_cache_layer.device,
+                        dtype=kv_cache_layer.dtype,
+                        non_blocking=(kv_cache_layer.device.type == "cuda"),
+                    )
+
+                page_manager = _get_ooc_page_manager(layer, kv_cache_layer)
+                slot_mapping = req.slot_mapping
+                pinned_ids = None
+                if page_manager is not None:
+                    slot_mapping, pinned_ids = _remap_slot_mapping_for_ooc(
+                        slot_mapping,
+                        self._block_size,
+                        page_manager,
+                        for_read=False,
+                    )
+                try:
+                    _inject_kv_into_layer(
+                        kv_cache_layer,
+                        kv_cache,
+                        slot_mapping,
+                        attn_metadata,
+                    )
+                finally:
+                    if page_manager is not None and pinned_ids:
+                        page_manager.unpin_blocks(pinned_ids)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # TODO: 若 start_load_kv 改为分层异步，应在此阻塞/轮询 layer_name 对应的任务完成
@@ -293,13 +316,28 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # - 记录 layer -> future，等待 wait_for_save 或 get_finished 清理
         # - 目前为同步写，阻塞在每层 save_kv_layer 内
 
+        layer = self._layer_map.get(layer_name)
         for req in metadata.requests:
             if not req.is_store:
                 continue
 
-            kv_cache = _extract_kv_from_layer(
-                kv_layer, req.slot_mapping, attn_metadata
-            )
+            slot_mapping = req.slot_mapping
+            page_manager = _get_ooc_page_manager(layer, kv_layer) if layer is not None else None
+            pinned_ids = None
+            if page_manager is not None:
+                slot_mapping, pinned_ids = _remap_slot_mapping_for_ooc(
+                    slot_mapping,
+                    self._block_size,
+                    page_manager,
+                    for_read=True,
+                )
+            try:
+                kv_cache = _extract_kv_from_layer(
+                    kv_layer, slot_mapping, attn_metadata
+                )
+            finally:
+                if page_manager is not None and pinned_ids:
+                    page_manager.unpin_blocks(pinned_ids)
 
             folder_abs = self._generate_foldername_debug(
                 req.token_ids, req.mm_hashes, create_folder=False
@@ -759,6 +797,82 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             create_folder=True,
         )
         return os.path.join(foldername, f"{layer_name}.safetensors")
+
+
+def _get_ooc_page_manager(layer: Any, kv_cache_layer: torch.Tensor):
+    if layer is None or kv_cache_layer.device.type != "cpu":
+        return None
+    store_dir = os.getenv("VLLM_OOC_KV_STORE_DIR", "")
+    if store_dir in ("", "0", "false", "False"):
+        return None
+    cache_id = id(kv_cache_layer)
+    existing = getattr(layer, "_ooc_page_manager", None)
+    existing_id = getattr(layer, "_ooc_page_manager_kv_cache_id", None)
+    if existing is not None and existing_id == cache_id:
+        return existing
+    try:
+        from vllm.v1.attention.backends.ooc_kv_store import (  # type: ignore
+            FileBlockStore,
+            OocPageManager,
+        )
+    except Exception:
+        return None
+    layer_key = getattr(layer, "_ooc_layer_key", None)
+    if not layer_key:
+        layer_idx = getattr(layer, "layer_idx", None)
+        if layer_idx is None:
+            layer_idx = getattr(layer, "layer_id", None)
+        if layer_idx is None:
+            layer_idx = id(layer)
+        layer_key = f"layer_{layer_idx}_pid_{os.getpid()}"
+        try:
+            setattr(layer, "_ooc_layer_key", layer_key)
+        except Exception:
+            pass
+    try:
+        store = FileBlockStore(store_dir, layer_key)
+        page_manager = OocPageManager(store, kv_cache_layer)
+    except Exception:
+        return None
+    try:
+        setattr(layer, "_ooc_page_manager", page_manager)
+        setattr(layer, "_ooc_page_manager_kv_cache_id", cache_id)
+    except Exception:
+        pass
+    return page_manager
+
+
+def _remap_slot_mapping_for_ooc(
+    slot_mapping: torch.Tensor,
+    block_size: int,
+    page_manager,
+    for_read: bool,
+) -> tuple[torch.Tensor, list[int]]:
+    if page_manager is None or block_size <= 0:
+        return slot_mapping, []
+    slot_mapping_cpu = slot_mapping
+    if slot_mapping_cpu.device.type != "cpu":
+        slot_mapping_cpu = slot_mapping_cpu.to("cpu")
+    if slot_mapping_cpu.numel() == 0:
+        return slot_mapping, []
+    valid = slot_mapping_cpu >= 0
+    if not valid.any():
+        return slot_mapping, []
+    slot_valid = slot_mapping_cpu[valid]
+    block_ids = (slot_valid // block_size).tolist()
+    unique_ids = list(dict.fromkeys(block_ids))
+    page_manager.ensure_blocks(unique_ids, for_read=for_read)
+    page_manager.pin_blocks(unique_ids)
+    phys_ids = page_manager.map_block_ids(unique_ids)
+    phys_map = dict(zip(unique_ids, phys_ids))
+    phys_block_ids = torch.tensor(
+        [phys_map[b] for b in block_ids],
+        dtype=slot_valid.dtype,
+    )
+    remapped = slot_mapping_cpu.clone()
+    remapped_valid = phys_block_ids * block_size + (slot_valid % block_size)
+    remapped[valid] = remapped_valid
+    return remapped.to(device=slot_mapping.device), unique_ids
 
 
 # ---------------- functional helpers ----------------
