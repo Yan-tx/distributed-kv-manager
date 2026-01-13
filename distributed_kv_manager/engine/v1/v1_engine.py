@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -200,6 +202,29 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         except Exception:
             # 存储初始化失败时，只保留 debug 路径
             self._v1_storage = None
+        self._layer_load_futures: dict[str, list[Any]] = {}
+        self._save_futures: list[Any] = []
+        self._futures_lock = threading.Lock()
+        self._folders_lock = threading.Lock()
+        self._layer_split_front = self._get_optional_int_config("layer_split_front")
+        self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
+        self._async_save_workers = self._get_int_config("v1_async_save_workers", 2)
+        self._load_executor = (
+            ThreadPoolExecutor(max_workers=self._async_load_workers)
+            if self._async_load_workers > 0
+            else None
+        )
+        self._save_executor = (
+            ThreadPoolExecutor(max_workers=self._async_save_workers)
+            if self._async_save_workers > 0
+            else None
+        )
+        logger.info(
+            "[v1_engine] async config: load_workers=%s save_workers=%s layer_split_front=%s",
+            self._async_load_workers,
+            self._async_save_workers,
+            self._layer_split_front,
+        )
 
     # ---------------- Worker-side ----------------
 
@@ -211,7 +236,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # TODO: 逐层异步加载设计：
         # - 若 metadata 带有 reqs_to_load_layers，逐层调度后台 download -> GPU copy 任务，记录 layer -> future
         # - get_finished/connector_output 可回传完成的 layer，供调度侧释放/继续
-        # - 当前实现为同步一次性加载，未做后台并行
+        # - 当前实现按 layer_split_front 同步前层/异步后层。
 
         attn_metadata = getattr(forward_context, "attn_metadata", None)
         if attn_metadata is None:
@@ -232,50 +257,47 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 kv_cache_layer = kv_cache_attr[
                     getattr(forward_context, "virtual_engine", 0)
                 ]
-                kv_cache = None
-
-                # 通过 v1_storage 从外部存储读取 per-layer safetensors
-                folder_abs = self._generate_foldername_debug(
-                    req.token_ids, req.mm_hashes, create_folder=False
-                )
-                folder_rel = os.path.basename(folder_abs)
-                rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
-                logger.info(
-                    "[v1_engine] load path: layer=%s, folder_abs=%s, rel_path=%s",
-                    layer_name,
-                    folder_abs,
-                    rel_path,
-                )
-                if self._v1_storage is not None:
-                    try:
-                        raw = self._v1_storage.download(rel_path)
-                        if raw is not None:
-                            kv_cache = safetensors.torch.load(raw)["kv_cache"].cuda()
-                    except Exception:
-                        kv_cache = None
-
-                # 兜底：从本地 debug 文件路径读取
-                if kv_cache is None:
-                    filename = self._generate_filename_debug(
-                        layer_name, req.token_ids, req.mm_hashes
+                layer_attn_metadata = attn_metadata
+                if isinstance(attn_metadata, dict):
+                    layer_attn_metadata = attn_metadata.get(
+                        layer_name, attn_metadata
                     )
-                    try:
-                        kv_cache = safetensors.torch.load_file(filename)[
-                            "kv_cache"
-                        ].cuda()
-                    except Exception:
-                        continue
-
-                _inject_kv_into_layer(
+                if self._load_executor is None or self._should_sync_layer(
+                    layer_name
+                ):
+                    self._load_and_inject(
+                        layer_name,
+                        kv_cache_layer,
+                        req,
+                        layer_attn_metadata,
+                    )
+                    continue
+                future = self._load_executor.submit(
+                    self._load_and_inject,
+                    layer_name,
                     kv_cache_layer,
-                    kv_cache,
-                    req.slot_mapping,
-                    attn_metadata,
+                    req,
+                    layer_attn_metadata,
                 )
+                with self._futures_lock:
+                    self._layer_load_futures.setdefault(layer_name, []).append(
+                        future
+                    )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        # TODO: 若 start_load_kv 改为分层异步，应在此阻塞/轮询 layer_name 对应的任务完成
-        # 例如：future = self._layer_load_futures.get(layer_name); future.result(timeout=...).
+        if self._load_executor is None:
+            return
+        with self._futures_lock:
+            futures = self._layer_load_futures.pop(layer_name, [])
+        for f in futures:
+            try:
+                f.result()
+            except Exception as exc:
+                logger.warning(
+                    "[v1_engine] wait_for_layer_load failed: layer=%s err=%s",
+                    layer_name,
+                    exc,
+                )
         return
 
     def save_kv_layer(
@@ -291,84 +313,45 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # TODO: 分层异步存储思路：
         # - 构造 layer_name 对应的 payload bytes（或 GPU -> host copy）后交给后台线程/IO 队列
         # - 记录 layer -> future，等待 wait_for_save 或 get_finished 清理
-        # - 目前为同步写，阻塞在每层 save_kv_layer 内
+        # - 当前实现按 layer_split_front 同步前层/异步后层。
 
         for req in metadata.requests:
             if not req.is_store:
                 continue
-
-            kv_cache = _extract_kv_from_layer(
-                kv_layer, req.slot_mapping, attn_metadata
-            )
-
-            folder_abs = self._generate_foldername_debug(
-                req.token_ids, req.mm_hashes, create_folder=False
-            )
-            folder_rel = os.path.basename(folder_abs)
-            rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
-            logger.info(
-                "[v1_engine] save path: layer=%s, folder_abs=%s, rel_path=%s, is_store=%s",
-                layer_name,
-                folder_abs,
-                rel_path,
-                req.is_store,
-            )
-
-            try:
-                data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
-            except Exception:
-                data = None
-
-            if self._v1_storage is not None and data is not None:
-                ok = False
-                try:
-                    ok = self._v1_storage.upload(rel_path, data)
-                except Exception:
-                    ok = False
-
-                # 写入成功时，按 hash 目录聚合写一条 v1 元数据记录
-                if ok and self._v1_meta is not None and folder_abs not in self._folders_with_meta:
-                    try:
-                        num_tokens = int(req.slot_mapping.numel())
-                    except Exception:
-                        num_tokens = 0
-                    try:
-                        file_size = len(data)
-                    except Exception:
-                        file_size = 0
-                    try:
-                        self._v1_meta.mark_hash_stored(
-                            folder_abs,
-                            num_tokens=num_tokens,
-                            file_size=file_size,
-                        )
-                        self._folders_with_meta.add(folder_abs)
-                    except Exception:
-                        pass
-
-                if not ok:
-                    filename = self._generate_filename_debug(
-                        layer_name, req.token_ids, req.mm_hashes
-                    )
-                    try:
-                        safetensors.torch.save_file(
-                            {"kv_cache": kv_cache.detach().cpu()}, filename
-                        )
-                    except Exception:
-                        pass
-            else:
-                filename = self._generate_filename_debug(
-                    layer_name, req.token_ids, req.mm_hashes
+            if self._save_executor is None or self._should_sync_layer(
+                layer_name
+            ):
+                self._save_one_layer(
+                    layer_name,
+                    kv_layer,
+                    attn_metadata,
+                    req,
                 )
-                try:
-                    safetensors.torch.save_file(
-                        {"kv_cache": kv_cache.detach().cpu()}, filename
-                    )
-                except Exception:
-                    pass
+                continue
+            future = self._save_executor.submit(
+                self._save_one_layer,
+                layer_name,
+                kv_layer,
+                attn_metadata,
+                req,
+            )
+            with self._futures_lock:
+                self._save_futures.append(future)
 
     def wait_for_save(self):
-        # TODO: 若 save_kv_layer 异步化，应在此等待所有 layer store 任务完成并处理失败重试
+        if self._save_executor is None:
+            return
+        with self._futures_lock:
+            futures = list(self._save_futures)
+            self._save_futures.clear()
+        for f in futures:
+            try:
+                f.result()
+            except Exception as exc:
+                logger.warning(
+                    "[v1_engine] wait_for_save failed: err=%s",
+                    exc,
+                )
         return
 
     def get_finished(
@@ -640,6 +623,212 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         # 3) 仍然失败则交由调用方使用默认路径
         return None
+
+    def _get_kv_transfer_value(self, name: str, default: Any) -> Any:
+        for kvt in (
+            getattr(self, "_kv_transfer_config", None),
+            getattr(self.vllm_config, "kv_transfer_config", None),
+        ):
+            if kvt is None:
+                continue
+            try:
+                val = getattr(kvt, name)
+            except Exception:
+                val = None
+            if val is not None:
+                return val
+            extra = getattr(kvt, "kv_connector_extra_config", None)
+            if isinstance(extra, dict) and name in extra:
+                return extra.get(name)
+            extra = getattr(kvt, "extra_config", None)
+            if isinstance(extra, dict) and name in extra:
+                return extra.get(name)
+        return default
+
+    def _get_int_config(self, name: str, default: int) -> int:
+        val = self._get_kv_transfer_value(name, default)
+        try:
+            return int(val)
+        except Exception:
+            return int(default)
+
+    def _get_optional_int_config(self, name: str) -> Optional[int]:
+        val = self._get_kv_transfer_value(name, None)
+        if val is None:
+            return None
+        try:
+            return int(val)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _extract_layer_index(layer_name: str) -> Optional[int]:
+        marker = "model.layers."
+        idx = layer_name.find(marker)
+        if idx == -1:
+            return None
+        start = idx + len(marker)
+        end = start
+        length = len(layer_name)
+        while end < length and layer_name[end].isdigit():
+            end += 1
+        if end == start:
+            return None
+        try:
+            return int(layer_name[start:end])
+        except Exception:
+            return None
+
+    def _should_sync_layer(self, layer_name: str) -> bool:
+        front_n = self._layer_split_front
+        if front_n is None:
+            return False
+        if front_n < 0:
+            return True
+        layer_idx = self._extract_layer_index(layer_name)
+        if layer_idx is None:
+            return False
+        return layer_idx < front_n
+
+    def _load_layer_kv(
+        self,
+        layer_name: str,
+        kv_cache_layer: torch.Tensor,
+        req: _ReqMeta,
+    ) -> Optional[torch.Tensor]:
+        kv_cache = None
+        folder_abs = self._generate_foldername_debug(
+            req.token_ids, req.mm_hashes, create_folder=False
+        )
+        folder_rel = os.path.basename(folder_abs)
+        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        logger.info(
+            "[v1_engine] load path: layer=%s, folder_abs=%s, rel_path=%s",
+            layer_name,
+            folder_abs,
+            rel_path,
+        )
+        if self._v1_storage is not None:
+            try:
+                raw = self._v1_storage.download(rel_path)
+                if raw is not None:
+                    kv_cache = safetensors.torch.load(raw)["kv_cache"]
+            except Exception:
+                kv_cache = None
+
+        if kv_cache is None:
+            filename = self._generate_filename_debug(
+                layer_name, req.token_ids, req.mm_hashes
+            )
+            try:
+                kv_cache = safetensors.torch.load_file(filename)["kv_cache"]
+            except Exception:
+                return None
+        try:
+            kv_cache = kv_cache.to(
+                device=kv_cache_layer.device, dtype=kv_cache_layer.dtype
+            )
+        except Exception:
+            try:
+                kv_cache = kv_cache.to(device=kv_cache_layer.device)
+            except Exception:
+                pass
+        return kv_cache
+
+    def _load_and_inject(
+        self,
+        layer_name: str,
+        kv_cache_layer: torch.Tensor,
+        req: _ReqMeta,
+        attn_metadata: Any,
+    ) -> None:
+        kv_cache = self._load_layer_kv(layer_name, kv_cache_layer, req)
+        if kv_cache is None:
+            return
+        _inject_kv_into_layer(
+            kv_cache_layer,
+            kv_cache,
+            req.slot_mapping,
+            attn_metadata,
+        )
+
+    def _save_one_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        req: _ReqMeta,
+    ) -> None:
+        kv_cache = _extract_kv_from_layer(
+            kv_layer, req.slot_mapping, attn_metadata
+        )
+        folder_abs = self._generate_foldername_debug(
+            req.token_ids, req.mm_hashes, create_folder=False
+        )
+        folder_rel = os.path.basename(folder_abs)
+        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        logger.info(
+            "[v1_engine] save path: layer=%s, folder_abs=%s, rel_path=%s, is_store=%s",
+            layer_name,
+            folder_abs,
+            rel_path,
+            req.is_store,
+        )
+        try:
+            data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
+        except Exception:
+            data = None
+
+        if self._v1_storage is not None and data is not None:
+            ok = False
+            try:
+                ok = self._v1_storage.upload(rel_path, data)
+            except Exception:
+                ok = False
+
+            if ok and self._v1_meta is not None:
+                with self._folders_lock:
+                    should_mark = folder_abs not in self._folders_with_meta
+                    if should_mark:
+                        self._folders_with_meta.add(folder_abs)
+                if should_mark:
+                    try:
+                        num_tokens = int(req.slot_mapping.numel())
+                    except Exception:
+                        num_tokens = 0
+                    try:
+                        file_size = len(data)
+                    except Exception:
+                        file_size = 0
+                    try:
+                        self._v1_meta.mark_hash_stored(
+                            folder_abs,
+                            num_tokens=num_tokens,
+                            file_size=file_size,
+                        )
+                    except Exception:
+                        pass
+
+            if not ok:
+                filename = self._generate_filename_debug(
+                    layer_name, req.token_ids, req.mm_hashes
+                )
+                try:
+                    safetensors.torch.save_file(
+                        {"kv_cache": kv_cache.detach().cpu()}, filename
+                    )
+                except Exception:
+                    pass
+        else:
+            filename = self._generate_filename_debug(
+                layer_name, req.token_ids, req.mm_hashes
+            )
+            try:
+                safetensors.torch.save_file(
+                    {"kv_cache": kv_cache.detach().cpu()}, filename
+                )
+            except Exception:
+                pass
 
     def _generate_foldername_debug(
         self,
