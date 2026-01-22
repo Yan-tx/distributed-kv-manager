@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Choose connector by vLLM version (v1 vs v0), similar to LMCache example.
+# Choose connector by vLLM version (v1 vs v0).
 # v0  -> DistributedKVConnector (legacy), with chunked prefill enabled.
 # v1  -> DKVEngineConnectorV1 (new offloading connector).
 if [[ "${USE_VLLM_V1:-0}" == "1" || "${VLLM_USE_V1:-0}" == "1" ]]; then

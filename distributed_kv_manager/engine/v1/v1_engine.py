@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import hashlib
+import sys
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -37,6 +40,7 @@ class _ReqMeta:
     slot_mapping: torch.Tensor
     is_store: bool
     mm_hashes: list[str]
+    folder_abs: Optional[str] = None
 
     @staticmethod
     def make_meta(
@@ -45,6 +49,7 @@ class _ReqMeta:
         block_size: int,
         is_store: bool,
         mm_hashes: list[str],
+        folder_abs: Optional[str] = None,
     ) -> "_ReqMeta":
         valid_num_tokens = _align_to_block_size(len(token_ids), block_size)
         token_ids_tensor = torch.tensor(token_ids)[:valid_num_tokens]
@@ -61,6 +66,7 @@ class _ReqMeta:
             slot_mapping=slot_mapping,
             is_store=is_store,
             mm_hashes=mm_hashes,
+            folder_abs=folder_abs,
         )
 
 
@@ -79,10 +85,34 @@ class _V1Metadata(KVConnectorMetadata):
         block_size: int,
         is_store: bool,
         mm_hashes: list[str],
+        folder_abs: Optional[str] = None,
     ) -> None:
         self.requests.append(
-            _ReqMeta.make_meta(token_ids, block_ids, block_size, is_store, mm_hashes)
+            _ReqMeta.make_meta(
+                token_ids,
+                block_ids,
+                block_size,
+                is_store,
+                mm_hashes,
+                folder_abs=folder_abs,
+            )
         )
+
+
+@dataclass
+class _RadixMatch:
+    matched_tokens: int
+    matched_index: int
+    matched_hash: Optional[str]
+    chunk_ends: list[int]
+    chunk_hashes: list[str]
+
+
+@dataclass
+class _PendingMeta:
+    num_tokens: int
+    total_size: int
+    failed: bool
 
 
 # ---------------- Engine (connector) implementation ----------------
@@ -101,7 +131,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             bs = 16
         self._block_size = int(bs)
         self._requests_need_load: dict[str, Any] = {}
-        self._folders_with_meta: set[str] = set()
+        self._radix_matches: dict[str, _RadixMatch] = {}
+        self._pending_meta: dict[str, _PendingMeta] = {}
+        self._pending_meta_lock = threading.Lock()
 
         self._storage_path = self._resolve_dkv_path(vllm_config) or "/tmp/kvcache/v1"
         logger.info("[v1_engine] dkv_storage_path=%s", self._storage_path)
@@ -110,6 +142,24 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._v1_storage: Optional[V1Storage]
         self._v1_meta: Optional[V1MetadataClient] = None
         self._v1_kv_expire_time: int = 0
+        self._radix_enable = False
+        self._radix_chunk_strategy = "semantic"
+        self._radix_chunk_tokens = 128
+        self._radix_chunk_min_tokens = 64
+        self._radix_chunk_max_tokens = 192
+        self._radix_boundary_mode = "paragraph_first"
+        self._radix_boundary_detect = "token_id_then_decode"
+        self._radix_boundary_pick = "near_min"
+        self._radix_paragraph_breaks = ["\n\n", "\r\n\r\n"]
+        self._radix_single_newline_as_sentence_end = False
+        self._radix_punct_token_ids: dict[str, set[int]] = {}
+        self._radix_punct_texts: dict[str, list[str]] = {
+            "sentence_end": [".", "!", "?"],
+            "clause": [";", ":"],
+            "comma": [","],
+        }
+        self._radix_store_intermediate = True
+        self._radix_store_every_n = 1
         try:
             from types import SimpleNamespace
 
@@ -153,12 +203,79 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 getattr(effective_kvt, "storage_type", "local"),
             )
 
+            self._radix_enable = bool(
+                self._get_kv_transfer_value("radix_enable", False)
+            )
+            self._radix_chunk_strategy = str(
+                self._get_kv_transfer_value("radix_chunk_strategy", "semantic")
+            ).lower()
+            self._radix_chunk_tokens = self._get_int_config(
+                "radix_chunk_tokens", 128
+            )
+            self._radix_chunk_min_tokens = self._get_int_config(
+                "radix_chunk_min_tokens", 64
+            )
+            self._radix_chunk_max_tokens = self._get_int_config(
+                "radix_chunk_max_tokens", 192
+            )
+            self._radix_boundary_mode = str(
+                self._get_kv_transfer_value(
+                    "radix_chunk_boundary_mode", "paragraph_first"
+                )
+            ).lower()
+            self._radix_boundary_detect = str(
+                self._get_kv_transfer_value(
+                    "radix_chunk_boundary_detect", "token_id_then_decode"
+                )
+            ).lower()
+            self._radix_boundary_pick = str(
+                self._get_kv_transfer_value(
+                    "radix_chunk_boundary_pick", "near_min"
+                )
+            ).lower()
+            self._radix_paragraph_breaks = self._get_list_config(
+                "radix_chunk_paragraph_breaks", ["\n\n", "\r\n\r\n"]
+            )
+            self._radix_single_newline_as_sentence_end = bool(
+                self._get_kv_transfer_value(
+                    "radix_chunk_treat_single_newline_as_sentence_end", False
+                )
+            )
+            self._radix_punct_token_ids = self._normalize_punct_token_ids(
+                self._get_dict_config("radix_chunk_punct_token_ids", {})
+            )
+            self._radix_punct_texts = self._normalize_punct_texts(
+                self._get_dict_config(
+                    "radix_chunk_punct_texts",
+                    {
+                        "sentence_end": [".", "!", "?"],
+                        "clause": [";", ":"],
+                        "comma": [","],
+                    },
+                )
+            )
+            self._radix_store_intermediate = bool(
+                self._get_kv_transfer_value("radix_store_intermediate", True)
+            )
+            self._radix_store_every_n = max(
+                1,
+                self._get_int_config("radix_store_every_n_chunks", 1),
+            )
+
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
             try:
                 endpoints = getattr(
                     self._kv_transfer_config, "etcd_endpoints", ["127.0.0.1:2379"]
                 )
-                prefix = "/kvmeta_v1"
+                prefix = (
+                    str(
+                        self._get_kv_transfer_value(
+                            "radix_meta_prefix", "/kvmeta_v1/radix"
+                        )
+                    )
+                    if self._radix_enable
+                    else "/kvmeta_v1"
+                )
                 self._v1_kv_expire_time = int(
                     getattr(self._kv_transfer_config, "kv_expire_time", 0)
                 )
@@ -184,8 +301,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     enable_prefetch = False
                     top_k = 0
                 if enable_prefetch and top_k > 0:
-                    import threading
-
                     t = threading.Thread(
                         target=self._run_initial_prefetch,
                         args=(top_k,),
@@ -205,7 +320,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._layer_load_futures: dict[str, list[Any]] = {}
         self._save_futures: list[Any] = []
         self._futures_lock = threading.Lock()
-        self._folders_lock = threading.Lock()
         self._layer_split_front = self._get_optional_int_config("layer_split_front")
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
         self._async_save_workers = self._get_int_config("v1_async_save_workers", 2)
@@ -340,6 +454,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
     def wait_for_save(self):
         if self._save_executor is None:
+            self._finalize_pending_meta()
             return
         with self._futures_lock:
             futures = list(self._save_futures)
@@ -352,6 +467,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     "[v1_engine] wait_for_save failed: err=%s",
                     exc,
                 )
+        self._finalize_pending_meta()
         return
 
     def get_finished(
@@ -369,57 +485,85 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     ) -> tuple[int, bool]:
         # 只根据 etcd/v1 元数据判断 External Cache 是否命中
         try:
-            token_ids = list(getattr(request, "prompt_token_ids", []) or [])
-            mm_hashes = [
-                getattr(f, "identifier", "")
-                for f in (getattr(request, "mm_features", []) or [])
-            ]
-            num_tokens_to_check = _align_to_block_size(
-                len(token_ids) - 1, self._block_size
-            )
-            folder = self._generate_foldername_debug(
-                torch.tensor(token_ids)[:num_tokens_to_check],
-                mm_hashes,
-                create_folder=False,
-            )
-            req_id = getattr(request, "request_id", getattr(request, "req_id", "?"))
-            if num_tokens_to_check <= 0:
+            token_ids = self._get_prompt_token_ids(request)
+            mm_hashes = self._get_mm_hashes(request)
+            req_id = self._get_req_id(request)
+            raw_tokens = token_ids[: max(0, len(token_ids) - 1)]
+            if len(raw_tokens) <= 0:
                 return 0, False
 
-            # 如果 v1 元数据不可用，视为无 External Cache：直接 miss，不做磁盘存在性检查
-            if self._v1_meta is None:
+            if not self._radix_enable:
+                num_tokens_to_check = _align_to_block_size(
+                    len(raw_tokens), self._block_size
+                )
+                folder = self._generate_foldername_debug(
+                    torch.tensor(raw_tokens)[:num_tokens_to_check],
+                    mm_hashes,
+                    create_folder=False,
+                )
+                if num_tokens_to_check <= 0:
+                    return 0, False
+
+                # 如果 v1 元数据不可用，视为无 External Cache：直接 miss，不做磁盘存在性检查
+                if self._v1_meta is None:
+                    logger.info(
+                        "[v1_engine] get_num_new_matched_tokens: req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s num_computed=%d",
+                        req_id,
+                        len(token_ids),
+                        num_tokens_to_check,
+                        folder,
+                        False,
+                        False,
+                        int(num_computed_tokens),
+                    )
+                    return 0, False
+
+                try:
+                    meta_exists = self._v1_meta.hash_exists(folder)
+                except Exception:
+                    meta_exists = False
+
                 logger.info(
                     "[v1_engine] get_num_new_matched_tokens: req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s num_computed=%d",
                     req_id,
                     len(token_ids),
                     num_tokens_to_check,
                     folder,
-                    False,
-                    False,
+                    True,
+                    bool(meta_exists),
                     int(num_computed_tokens),
                 )
-                return 0, False
+                if not meta_exists:
+                    return 0, False
 
+                logger.info("External Cache Hit!")
+                return max(0, num_tokens_to_check - int(num_computed_tokens)), False
+
+            match = self._radix_match_prefix(raw_tokens, mm_hashes)
+            self._radix_matches[req_id] = match
             try:
-                meta_exists = self._v1_meta.hash_exists(folder)
+                matched_chunks = match.matched_index + 1 if match.matched_index >= 0 else 0
+                logger.info(
+                    "[v1_engine] radix_match: req=%s total_tokens=%d chunks=%d matched_tokens=%d matched_chunks=%d",
+                    req_id,
+                    len(raw_tokens),
+                    len(match.chunk_ends),
+                    match.matched_tokens,
+                    matched_chunks,
+                )
             except Exception:
-                meta_exists = False
-
+                pass
             logger.info(
-                "[v1_engine] get_num_new_matched_tokens: req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s num_computed=%d",
+                "[v1_engine] get_num_new_matched_tokens(radix): req=%s len=%d matched=%d meta_enabled=%s num_computed=%d",
                 req_id,
                 len(token_ids),
-                num_tokens_to_check,
-                folder,
-                True,
-                bool(meta_exists),
+                match.matched_tokens,
+                self._v1_meta is not None,
                 int(num_computed_tokens),
             )
-            if not meta_exists:
+            if match.matched_tokens <= 0:
                 return 0, False
-
-            logger.info("External Cache Hit!")
-            return max(0, num_tokens_to_check - int(num_computed_tokens)), False
+            return max(0, match.matched_tokens - int(num_computed_tokens)), False
         except Exception:
             return 0, False
 
@@ -438,84 +582,124 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         # 新调度请求
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
-            token_ids = list(getattr(new_req, "prompt_token_ids", []) or [])
-            mm_hashes = [
-                getattr(f, "identifier", "")
-                for f in (getattr(new_req, "mm_features", []) or [])
-            ]
-            num_tokens_to_check = _align_to_block_size(
-                len(token_ids) - 1, self._block_size
-            )
-            if num_tokens_to_check <= 0:
+            token_ids = self._get_prompt_token_ids(new_req)
+            mm_hashes = self._get_mm_hashes(new_req)
+            req_id = self._get_req_id(new_req)
+            raw_tokens = token_ids[: max(0, len(token_ids) - 1)]
+            if len(raw_tokens) <= 0:
                 continue
-            aligned_tokens = token_ids[:num_tokens_to_check]
-            if getattr(new_req, "req_id", None) in self._requests_need_load:
-                logger.info(
-                    "[v1_engine] build_connector_meta: new_req=%s -> LOAD",
-                    getattr(new_req, "req_id", None),
-                )
-                meta.add_request(
-                    token_ids=aligned_tokens,
-                    block_ids=(getattr(new_req, "block_ids", [[0]]) or [[0]])[0],
-                    block_size=self._block_size,
-                    is_store=False,
-                    mm_hashes=mm_hashes,
-                )
-            else:
-                folder = self._generate_foldername_debug(
-                    torch.tensor(aligned_tokens),
-                    mm_hashes,
-                    create_folder=False,
-                )
+            block_ids = (getattr(new_req, "block_ids", [[0]]) or [[0]])[0]
 
-                # 若元数据不可用，则一律视为需要 STORE（不做磁盘存在性判断）
-                if self._v1_meta is None:
+            if not self._radix_enable:
+                num_tokens_to_check = _align_to_block_size(
+                    len(raw_tokens), self._block_size
+                )
+                if num_tokens_to_check <= 0:
+                    continue
+                aligned_tokens = raw_tokens[:num_tokens_to_check]
+                if getattr(new_req, "req_id", None) in self._requests_need_load:
                     logger.info(
-                        "[v1_engine] build_connector_meta: new_req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s -> STORE",
+                        "[v1_engine] build_connector_meta: new_req=%s -> LOAD",
                         getattr(new_req, "req_id", None),
-                        len(token_ids),
-                        num_tokens_to_check,
-                        folder,
-                        False,
-                        False,
                     )
                     meta.add_request(
                         token_ids=aligned_tokens,
-                        block_ids=(getattr(new_req, "block_ids", [[0]]) or [[0]])[
-                            0
-                        ],
+                        block_ids=block_ids,
                         block_size=self._block_size,
-                        is_store=True,
+                        is_store=False,
                         mm_hashes=mm_hashes,
                     )
                 else:
-                    try:
-                        meta_exists = self._v1_meta.hash_exists(folder)
-                    except Exception:
-                        meta_exists = False
-                    logger.info(
-                        "[v1_engine] build_connector_meta: new_req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s",
-                        getattr(new_req, "req_id", None),
-                        len(token_ids),
-                        num_tokens_to_check,
-                        folder,
-                        True,
-                        bool(meta_exists),
+                    folder = self._generate_foldername_debug(
+                        torch.tensor(aligned_tokens),
+                        mm_hashes,
+                        create_folder=False,
                     )
-                    if not meta_exists:
+
+                    # 若元数据不可用，则一律视为需要 STORE（不做磁盘存在性判断）
+                    if self._v1_meta is None:
                         logger.info(
-                            "[v1_engine] build_connector_meta: new_req=%s -> STORE",
+                            "[v1_engine] build_connector_meta: new_req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s -> STORE",
                             getattr(new_req, "req_id", None),
+                            len(token_ids),
+                            num_tokens_to_check,
+                            folder,
+                            False,
+                            False,
                         )
                         meta.add_request(
                             token_ids=aligned_tokens,
-                            block_ids=(
-                                getattr(new_req, "block_ids", [[0]]) or [[0]]
-                            )[0],
+                            block_ids=block_ids,
                             block_size=self._block_size,
                             is_store=True,
                             mm_hashes=mm_hashes,
                         )
+                    else:
+                        try:
+                            meta_exists = self._v1_meta.hash_exists(folder)
+                        except Exception:
+                            meta_exists = False
+                        logger.info(
+                            "[v1_engine] build_connector_meta: new_req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s",
+                            getattr(new_req, "req_id", None),
+                            len(token_ids),
+                            num_tokens_to_check,
+                            folder,
+                            True,
+                            bool(meta_exists),
+                        )
+                        if not meta_exists:
+                            logger.info(
+                                "[v1_engine] build_connector_meta: new_req=%s -> STORE",
+                                getattr(new_req, "req_id", None),
+                            )
+                            meta.add_request(
+                                token_ids=aligned_tokens,
+                                block_ids=block_ids,
+                                block_size=self._block_size,
+                                is_store=True,
+                                mm_hashes=mm_hashes,
+                            )
+                continue
+
+            match = self._radix_matches.pop(req_id, None)
+            if match is None:
+                match = self._radix_match_prefix(raw_tokens, mm_hashes)
+
+            if req_id in self._requests_need_load:
+                if match.matched_tokens > 0 and match.matched_hash:
+                    folder_abs = os.path.join(self._storage_path, match.matched_hash)
+                    logger.info(
+                        "[v1_engine] build_connector_meta(radix): req=%s -> LOAD prefix=%d",
+                        req_id,
+                        match.matched_tokens,
+                    )
+                    meta.add_request(
+                        token_ids=raw_tokens[: match.matched_tokens],
+                        block_ids=block_ids,
+                        block_size=self._block_size,
+                        is_store=False,
+                        mm_hashes=mm_hashes,
+                        folder_abs=folder_abs,
+                    )
+
+            store_prefixes = self._radix_select_store_prefixes(match)
+            if store_prefixes:
+                logger.info(
+                    "[v1_engine] build_connector_meta(radix): req=%s -> STORE prefixes=%d",
+                    req_id,
+                    len(store_prefixes),
+                )
+            for end_idx, hash_hex in store_prefixes:
+                folder_abs = os.path.join(self._storage_path, hash_hex)
+                meta.add_request(
+                    token_ids=raw_tokens[:end_idx],
+                    block_ids=block_ids,
+                    block_size=self._block_size,
+                    is_store=True,
+                    mm_hashes=mm_hashes,
+                    folder_abs=folder_abs,
+                )
 
         # 已缓存请求（可选）
         cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
@@ -661,6 +845,79 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         except Exception:
             return None
 
+    def _get_list_config(self, name: str, default: list[str]) -> list[str]:
+        val = self._get_kv_transfer_value(name, default)
+        if val is None:
+            return list(default)
+        if isinstance(val, (list, tuple, set)):
+            return [str(v) for v in val]
+        if isinstance(val, str):
+            return [val]
+        return list(default)
+
+    def _get_dict_config(self, name: str, default: dict[str, Any]) -> dict[str, Any]:
+        val = self._get_kv_transfer_value(name, default)
+        return val if isinstance(val, dict) else dict(default)
+
+    @staticmethod
+    def _normalize_punct_token_ids(
+        raw: dict[str, Any]
+    ) -> dict[str, set[int]]:
+        out: dict[str, set[int]] = {}
+        for key, value in (raw or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple, set)):
+                items = value
+            else:
+                items = [value]
+            cleaned: set[int] = set()
+            for item in items:
+                try:
+                    cleaned.add(int(item))
+                except Exception:
+                    continue
+            out[str(key)] = cleaned
+        return out
+
+    @staticmethod
+    def _normalize_punct_texts(
+        raw: dict[str, Any]
+    ) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for key, value in (raw or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple, set)):
+                items = value
+            else:
+                items = [value]
+            cleaned: list[str] = []
+            for item in items:
+                try:
+                    cleaned.append(str(item))
+                except Exception:
+                    continue
+            out[str(key)] = cleaned
+        return out
+
+    def _get_req_id(self, request: Any) -> str:
+        return str(getattr(request, "request_id", getattr(request, "req_id", "?")))
+
+    def _get_prompt_token_ids(self, request: Any) -> list[int]:
+        return list(getattr(request, "prompt_token_ids", []) or [])
+
+    def _get_mm_hashes(self, request: Any) -> list[str]:
+        mm_hashes = getattr(request, "mm_hashes", None)
+        if isinstance(mm_hashes, list) and mm_hashes:
+            return [str(h) for h in mm_hashes if h is not None]
+        out: list[str] = []
+        for feat in (getattr(request, "mm_features", []) or []):
+            ident = getattr(feat, "identifier", None)
+            if ident:
+                out.append(str(ident))
+        return out
+
     @staticmethod
     def _extract_layer_index(layer_name: str) -> Optional[int]:
         marker = "model.layers."
@@ -690,6 +947,358 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return False
         return layer_idx < front_n
 
+    def _radix_match_prefix(
+        self, token_ids: list[int], mm_hashes: list[str]
+    ) -> _RadixMatch:
+        chunk_ends, chunk_hashes = self._radix_build_chain(token_ids, mm_hashes)
+        matched_tokens = 0
+        matched_index = -1
+        matched_hash = None
+        if self._v1_meta is None:
+            return _RadixMatch(
+                matched_tokens,
+                matched_index,
+                matched_hash,
+                chunk_ends,
+                chunk_hashes,
+            )
+        for i, (end_idx, h) in enumerate(zip(chunk_ends, chunk_hashes)):
+            folder_abs = os.path.join(self._storage_path, h)
+            try:
+                exists = self._v1_meta.hash_exists(folder_abs)
+            except Exception:
+                exists = False
+            if not exists:
+                break
+            matched_tokens = end_idx
+            matched_index = i
+            matched_hash = h
+        return _RadixMatch(
+            matched_tokens,
+            matched_index,
+            matched_hash,
+            chunk_ends,
+            chunk_hashes,
+        )
+
+    def _radix_select_store_prefixes(
+        self, match: _RadixMatch
+    ) -> list[tuple[int, str]]:
+        if not match.chunk_ends:
+            return []
+        if not self._radix_store_intermediate:
+            end_idx = match.chunk_ends[-1]
+            if self._v1_meta is not None and match.matched_index >= len(match.chunk_ends) - 1:
+                return []
+            return [(end_idx, match.chunk_hashes[-1])]
+        out: list[tuple[int, str]] = []
+        for i, (end_idx, h) in enumerate(zip(match.chunk_ends, match.chunk_hashes)):
+            is_last = i == len(match.chunk_ends) - 1
+            if not is_last and (self._radix_store_every_n > 1):
+                if ((i + 1) % self._radix_store_every_n) != 0:
+                    continue
+            if self._v1_meta is not None and i <= match.matched_index:
+                continue
+            out.append((end_idx, h))
+        return out
+
+    def _radix_build_chain(
+        self, token_ids: list[int], mm_hashes: list[str]
+    ) -> tuple[list[int], list[str]]:
+        chunk_ends = self._radix_chunk_ends(token_ids)
+        chunk_hashes: list[str] = []
+        prev_hash: Optional[str] = None
+        cursor = 0
+        for end_idx in chunk_ends:
+            chunk = token_ids[cursor:end_idx]
+            h = self._radix_hash_chunk(prev_hash, chunk, mm_hashes)
+            chunk_hashes.append(h)
+            prev_hash = h
+            cursor = end_idx
+        return chunk_ends, chunk_hashes
+
+    def _radix_chunk_ends(self, token_ids: list[int]) -> list[int]:
+        total = len(token_ids)
+        if total <= 0:
+            return []
+        if total < self._radix_chunk_min_tokens:
+            end = self._radix_align_end(0, total, total)
+            return [end] if end > 0 else []
+        strategy = self._radix_chunk_strategy
+        if strategy == "fixed":
+            return self._radix_fixed_chunks(token_ids, self._radix_chunk_tokens)
+        if strategy == "heuristic":
+            return self._radix_heuristic_chunks(token_ids, self._radix_chunk_tokens)
+        return self._radix_semantic_chunks(token_ids)
+
+    def _radix_fixed_chunks(self, token_ids: list[int], size: int) -> list[int]:
+        total = len(token_ids)
+        if size <= 0:
+            return [total]
+        out: list[int] = []
+        cursor = 0
+        while cursor < total:
+            end = min(cursor + size, total)
+            end = self._radix_align_end(cursor, end, total)
+            if end <= cursor:
+                break
+            out.append(end)
+            cursor = end
+        return out
+
+    def _radix_heuristic_chunks(
+        self, token_ids: list[int], size: int
+    ) -> list[int]:
+        total = len(token_ids)
+        if size <= 0:
+            return [total]
+        out: list[int] = []
+        cursor = 0
+        lookback = min(8, max(1, size))
+        while cursor < total:
+            target_end = min(cursor + size, total)
+            window_start = max(cursor + self._radix_chunk_min_tokens, cursor)
+            look_start = max(window_start, target_end - lookback)
+            end = self._radix_find_boundary(
+                token_ids,
+                look_start,
+                target_end,
+                target=cursor + size,
+            )
+            if end is None:
+                end = target_end
+            end = self._radix_align_end(cursor, end, total)
+            if end <= cursor:
+                break
+            out.append(end)
+            cursor = end
+        return out
+
+    def _radix_semantic_chunks(self, token_ids: list[int]) -> list[int]:
+        total = len(token_ids)
+        out: list[int] = []
+        cursor = 0
+        while cursor < total:
+            remaining = total - cursor
+            if remaining <= self._radix_chunk_min_tokens:
+                end = total
+            else:
+                window_start = min(cursor + self._radix_chunk_min_tokens, total)
+                window_end = min(cursor + self._radix_chunk_max_tokens, total)
+                end = self._radix_find_boundary(
+                    token_ids,
+                    window_start,
+                    window_end,
+                    target=cursor + self._radix_chunk_tokens,
+                )
+                if end is None:
+                    end = window_end
+            end = self._radix_align_end(cursor, end, total)
+            if end <= cursor:
+                break
+            out.append(end)
+            cursor = end
+        return out
+
+    def _radix_align_end(self, cursor: int, end: int, total: int) -> int:
+        if self._block_size <= 1:
+            return end
+        aligned_len = _align_to_block_size(end - cursor, self._block_size)
+        return min(total, cursor + aligned_len)
+
+    def _radix_find_boundary(
+        self,
+        token_ids: list[int],
+        start: int,
+        end: int,
+        target: int,
+    ) -> Optional[int]:
+        if end <= start:
+            return None
+        priorities = self._radix_boundary_priorities()
+        candidates: dict[str, list[int]] = {
+            "paragraph": [],
+            "sentence_end": [],
+            "clause": [],
+            "comma": [],
+        }
+        for idx in range(start, end):
+            token_id = token_ids[idx]
+            token_text = self._radix_decode_token(token_id)
+            if self._radix_is_paragraph(token_text):
+                candidates["paragraph"].append(idx + 1)
+            if self._radix_is_sentence_end(token_id, token_text):
+                candidates["sentence_end"].append(idx + 1)
+            if self._radix_is_clause(token_id, token_text):
+                candidates["clause"].append(idx + 1)
+            if self._radix_is_comma(token_id, token_text):
+                candidates["comma"].append(idx + 1)
+
+        for key in priorities:
+            if candidates.get(key):
+                return self._radix_pick_boundary(
+                    candidates[key], start, end, target
+                )
+        return None
+
+    def _radix_boundary_priorities(self) -> list[str]:
+        mode = self._radix_boundary_mode
+        if mode == "sentence_first":
+            return ["sentence_end", "paragraph", "clause", "comma"]
+        if mode in ("sentence_only", "paragraph_sentence_only"):
+            return ["paragraph", "sentence_end"]
+        return ["paragraph", "sentence_end", "clause", "comma"]
+
+    def _radix_pick_boundary(
+        self,
+        candidates: list[int],
+        window_start: int,
+        window_end: int,
+        target: int,
+    ) -> int:
+        pick = self._radix_boundary_pick
+        if pick == "near_max":
+            return max(candidates)
+        if pick == "near_target":
+            return min(candidates, key=lambda x: abs(x - target))
+        return min(candidates)
+
+    def _radix_decode_token(self, token_id: int) -> Optional[str]:
+        if self._radix_boundary_detect not in ("decode", "token_id_then_decode"):
+            return None
+        tokenizer = None
+        if tokenizer is None:
+            return None
+        try:
+            return tokenizer.decode([int(token_id)])
+        except Exception:
+            return None
+
+    def _radix_use_token_ids(self) -> bool:
+        return self._radix_boundary_detect in ("token_id", "token_id_then_decode")
+
+    def _radix_is_paragraph(self, token_text: Optional[str]) -> bool:
+        if not token_text:
+            return False
+        for marker in self._radix_paragraph_breaks:
+            if marker and marker in token_text:
+                return True
+        return False
+
+    def _radix_is_sentence_end(
+        self, token_id: int, token_text: Optional[str]
+    ) -> bool:
+        if self._radix_use_token_ids():
+            ids = self._radix_punct_token_ids.get("sentence_end", set())
+            if ids and token_id in ids:
+                return True
+        if token_text is None:
+            return False
+        if self._radix_single_newline_as_sentence_end and "\n" in token_text:
+            return True
+        for mark in self._radix_punct_texts.get("sentence_end", []):
+            if mark and mark in token_text:
+                return True
+        return False
+
+    def _radix_is_clause(
+        self, token_id: int, token_text: Optional[str]
+    ) -> bool:
+        if self._radix_use_token_ids():
+            ids = self._radix_punct_token_ids.get("clause", set())
+            if ids and token_id in ids:
+                return True
+        if token_text is None:
+            return False
+        for mark in self._radix_punct_texts.get("clause", []):
+            if mark and mark in token_text:
+                return True
+        return False
+
+    def _radix_is_comma(
+        self, token_id: int, token_text: Optional[str]
+    ) -> bool:
+        if self._radix_use_token_ids():
+            ids = self._radix_punct_token_ids.get("comma", set())
+            if ids and token_id in ids:
+                return True
+        if token_text is None:
+            return False
+        for mark in self._radix_punct_texts.get("comma", []):
+            if mark and mark in token_text:
+                return True
+        return False
+
+    def _radix_hash_chunk(
+        self,
+        prev_hash: Optional[str],
+        chunk_ids: list[int],
+        mm_hashes: list[str],
+    ) -> str:
+        hasher = hashlib.md5()
+        if prev_hash:
+            try:
+                hasher.update(bytes.fromhex(prev_hash))
+                hasher.update(b"\x00")
+            except Exception:
+                pass
+        elif mm_hashes:
+            try:
+                hasher.update("|".join(mm_hashes).encode("utf-8"))
+                hasher.update(b"\x00")
+            except Exception:
+                pass
+        hasher.update(self._pack_token_ids_u32(chunk_ids))
+        return hasher.hexdigest()
+
+    @staticmethod
+    def _pack_token_ids_u32(token_ids: list[int]) -> bytes:
+        if not token_ids:
+            return b""
+        arr = array("I", [(tid & 0xFFFFFFFF) for tid in token_ids])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr.tobytes()
+
+    def _update_pending_meta(
+        self, folder_abs: str, num_tokens: int, file_size: int, ok: bool
+    ) -> None:
+        if self._v1_meta is None:
+            return
+        with self._pending_meta_lock:
+            entry = self._pending_meta.get(folder_abs)
+            if entry is None:
+                entry = _PendingMeta(
+                    num_tokens=int(num_tokens or 0),
+                    total_size=0,
+                    failed=False,
+                )
+                self._pending_meta[folder_abs] = entry
+            entry.num_tokens = max(entry.num_tokens, int(num_tokens or 0))
+            entry.total_size += int(file_size or 0)
+            if not ok:
+                entry.failed = True
+
+    def _finalize_pending_meta(self) -> None:
+        if self._v1_meta is None:
+            with self._pending_meta_lock:
+                self._pending_meta.clear()
+            return
+        with self._pending_meta_lock:
+            pending = dict(self._pending_meta)
+            self._pending_meta.clear()
+        for folder_abs, entry in pending.items():
+            if entry.failed:
+                continue
+            try:
+                self._v1_meta.mark_hash_stored(
+                    folder_abs,
+                    num_tokens=entry.num_tokens,
+                    file_size=entry.total_size,
+                )
+            except Exception:
+                continue
+
     def _load_layer_kv(
         self,
         layer_name: str,
@@ -697,7 +1306,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         req: _ReqMeta,
     ) -> Optional[torch.Tensor]:
         kv_cache = None
-        folder_abs = self._generate_foldername_debug(
+        folder_abs = req.folder_abs or self._generate_foldername_debug(
             req.token_ids, req.mm_hashes, create_folder=False
         )
         folder_rel = os.path.basename(folder_abs)
@@ -718,7 +1327,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         if kv_cache is None:
             filename = self._generate_filename_debug(
-                layer_name, req.token_ids, req.mm_hashes
+                layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
             )
             try:
                 kv_cache = safetensors.torch.load_file(filename)["kv_cache"]
@@ -762,7 +1371,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         kv_cache = _extract_kv_from_layer(
             kv_layer, req.slot_mapping, attn_metadata
         )
-        folder_abs = self._generate_foldername_debug(
+        folder_abs = req.folder_abs or self._generate_foldername_debug(
             req.token_ids, req.mm_hashes, create_folder=False
         )
         folder_rel = os.path.basename(folder_abs)
@@ -785,33 +1394,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok = self._v1_storage.upload(rel_path, data)
             except Exception:
                 ok = False
-
-            if ok and self._v1_meta is not None:
-                with self._folders_lock:
-                    should_mark = folder_abs not in self._folders_with_meta
-                    if should_mark:
-                        self._folders_with_meta.add(folder_abs)
-                if should_mark:
-                    try:
-                        num_tokens = int(req.slot_mapping.numel())
-                    except Exception:
-                        num_tokens = 0
-                    try:
-                        file_size = len(data)
-                    except Exception:
-                        file_size = 0
-                    try:
-                        self._v1_meta.mark_hash_stored(
-                            folder_abs,
-                            num_tokens=num_tokens,
-                            file_size=file_size,
-                        )
-                    except Exception:
-                        pass
+            file_size = len(data) if data is not None else 0
+            try:
+                num_tokens = int(req.slot_mapping.numel())
+            except Exception:
+                num_tokens = 0
+            self._update_pending_meta(folder_abs, num_tokens, file_size, ok)
 
             if not ok:
                 filename = self._generate_filename_debug(
-                    layer_name, req.token_ids, req.mm_hashes
+                    layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
                 )
                 try:
                     safetensors.torch.save_file(
@@ -821,7 +1413,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     pass
         else:
             filename = self._generate_filename_debug(
-                layer_name, req.token_ids, req.mm_hashes
+                layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
             )
             try:
                 safetensors.torch.save_file(
@@ -829,6 +1421,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
             except Exception:
                 pass
+            file_size = 0
+            try:
+                file_size = int(os.path.getsize(filename))
+            except Exception:
+                file_size = 0
+            try:
+                num_tokens = int(req.slot_mapping.numel())
+            except Exception:
+                num_tokens = 0
+            self._update_pending_meta(folder_abs, num_tokens, file_size, True)
 
     def _generate_foldername_debug(
         self,
@@ -941,12 +1543,20 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         layer_name: str,
         token_ids: torch.Tensor,
         mm_hashes: list[str],
+        folder_abs: Optional[str] = None,
     ) -> str:
-        foldername = self._generate_foldername_debug(
-            token_ids,
-            mm_hashes,
-            create_folder=True,
-        )
+        foldername = folder_abs
+        if foldername is None:
+            foldername = self._generate_foldername_debug(
+                token_ids,
+                mm_hashes,
+                create_folder=True,
+            )
+        else:
+            try:
+                os.makedirs(foldername, exist_ok=True)
+            except Exception:
+                pass
         return os.path.join(foldername, f"{layer_name}.safetensors")
 
 
