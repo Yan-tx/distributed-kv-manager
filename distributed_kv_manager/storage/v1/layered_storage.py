@@ -81,10 +81,13 @@ class V1LayeredStorage(AbstractStorage):
 
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         """远端始终写入；需要缓存的层额外写本地。"""
+        # 远端始终写入
         remote_ok = self._remote.upload(file_path, data)
+
         local_ok = True
         if self._should_use_local(file_path):
             local_ok = self._local.upload(file_path, data)
+
         logger.debug(
             "V1LayeredStorage.upload path=%s use_local=%s remote_ok=%s local_ok=%s",
             file_path,
@@ -101,6 +104,8 @@ class V1LayeredStorage(AbstractStorage):
             if data is not None:
                 logger.debug("V1LayeredStorage.download hit local for %s", file_path)
                 return data
+
+        # 回退到远端
         data = self._remote.download(file_path)
         if data is not None:
             logger.debug("V1LayeredStorage.download hit remote for %s", file_path)

@@ -142,3 +142,5 @@ analysis.md
 responses/
 responses_v1/
 tests_v0/
+.traee/
+.claude/

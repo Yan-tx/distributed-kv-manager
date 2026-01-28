@@ -27,13 +27,14 @@ export KV_DEBUG_DUMP=${KV_DEBUG_DUMP:-1}
 export KV_DEBUG_DUMP_FILE=${KV_DEBUG_DUMP_FILE:-/tmp/kv_engine_debug.log}
 export VLLM_NO_USAGE_STATS=1
 export VLLM_LOG_LEVEL=${VLLM_LOG_LEVEL:-DEBUG}
+export KV_MAX_MODEL_LEN=${KV_MAX_MODEL_LEN:-2048}
 
 if [[ "${USE_VLLM_V1}" == "1" ]]; then
   export PORT=${PORT:-8100}
   python -u -m vllm.entrypoints.openai.api_server \
     --model /tmp/ckpt/Qwen3-0.6B \
     --port "${PORT}" \
-    --max-model-len 512 \
+    --max-model-len "${KV_MAX_MODEL_LEN}" \
     --gpu-memory-utilization 0.7 \
     --max-num-batched-tokens "${KV_MAX_NUM_BATCHED_TOKENS}" \
     --max-num-seqs "${KV_MAX_NUM_SEQS}" \

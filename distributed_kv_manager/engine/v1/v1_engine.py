@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import os
 import threading
 import hashlib
@@ -166,9 +167,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             # 优先用 config.json 里的 kv_transfer_config
             try:
                 cfg_path = self._get_config_path(vllm_config)
+                if cfg_path:
+                    self._config_dir = os.path.dirname(os.path.abspath(cfg_path))
+                else:
+                    self._config_dir = os.getcwd()
                 cfg_json = load_config_from_json(cfg_path) if cfg_path else load_config_from_json()
                 kvt_json = getattr(cfg_json, "kv_transfer_config", None)
             except Exception:
+                self._config_dir = os.getcwd()
                 kvt_json = None
 
             if kvt_json is not None:
@@ -859,14 +865,68 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         val = self._get_kv_transfer_value(name, default)
         return val if isinstance(val, dict) else dict(default)
 
-    @staticmethod
+    def _resolve_config_path(self, path: str) -> Optional[str]:
+        if not path:
+            return None
+        try:
+            p = str(path)
+        except Exception:
+            return None
+        if os.path.isabs(p):
+            return p
+        base = getattr(self, "_config_dir", None) or os.getcwd()
+        return os.path.join(base, p)
+
+    def _load_token_id_file(self, path: str) -> list[int]:
+        resolved = self._resolve_config_path(path)
+        if not resolved or not os.path.exists(resolved):
+            logger.warning("[v1_engine] punct token id file not found: %s", path)
+            return []
+        try:
+            with open(resolved, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            logger.warning(
+                "[v1_engine] failed to read punct token id file %s: %s",
+                resolved,
+                exc,
+            )
+            return []
+        if isinstance(data, dict):
+            data = data.get("sentence_end", [])
+        if isinstance(data, (list, tuple, set)):
+            items = data
+        else:
+            items = [data]
+        cleaned: list[int] = []
+        for item in items:
+            try:
+                cleaned.append(int(item))
+            except Exception:
+                continue
+        return cleaned
+
     def _normalize_punct_token_ids(
-        raw: dict[str, Any]
+        self, raw: dict[str, Any]
     ) -> dict[str, set[int]]:
         out: dict[str, set[int]] = {}
         for key, value in (raw or {}).items():
             if value is None:
                 continue
+            k = str(key)
+            if k.endswith("_file"):
+                base_key = k[: -len("_file")]
+                loaded = self._load_token_id_file(value)
+                if loaded:
+                    out.setdefault(base_key, set()).update(loaded)
+                continue
+            if isinstance(value, str):
+                maybe_path = self._resolve_config_path(value)
+                if maybe_path and os.path.exists(maybe_path):
+                    loaded = self._load_token_id_file(value)
+                    if loaded:
+                        out.setdefault(k, set()).update(loaded)
+                    continue
             if isinstance(value, (list, tuple, set)):
                 items = value
             else:
@@ -877,7 +937,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     cleaned.add(int(item))
                 except Exception:
                     continue
-            out[str(key)] = cleaned
+            out[k] = cleaned
         return out
 
     @staticmethod

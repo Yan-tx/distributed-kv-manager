@@ -9,6 +9,7 @@ from .caching_storage import CachingStorage
 from .composite_storage import CompositeStorage
 from .path_mapper import HashBucketPathMapper, MappedStorage
 from .v1.layered_storage import V1LayeredStorage
+from .v1.append_storage import RadixAppendStorage
 
 logger = logging.getLogger("StorageFactory")
 
@@ -166,6 +167,7 @@ class StorageFactory:
             front_n = _get("layer_split_front", None)
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
+            append_layout = _get("radix_append_layout", "per_layer")
 
             def _import_backend_v1(class_path: str):
                 try:
@@ -194,10 +196,28 @@ class StorageFactory:
                 else:
                     remote_backend = _NoopRemoteStorage()
 
+            # 检查是否启用 radix 的 append 存储（仅远端）。
+            radix_enable = _get("radix_enable", False)
+            radix_append = _get("radix_append_storage", False) and radix_enable
+            if radix_append:
+                if isinstance(remote_backend, LocalStorage):
+                    remote_backend = RadixAppendStorage(
+                        str(remote_dir),
+                        layout=append_layout,
+                    )
+                    remote_backend.is_append_storage = True
+                elif not isinstance(remote_backend, _NoopRemoteStorage):
+                    logger.warning(
+                        "radix_append_storage enabled but remote backend %s does not support append",
+                        type(remote_backend).__name__,
+                    )
+
             if mapper_enabled and not isinstance(local_backend, _NoopRemoteStorage):
                 local_backend = MappedStorage(local_backend, mapper)
             if mapper_enabled and not isinstance(remote_backend, _NoopRemoteStorage):
-                remote_backend = MappedStorage(remote_backend, mapper)
+                # per_layer 布局依赖路径中的 layer 信息，避免被 hash 映射覆盖
+                if not (radix_append and str(append_layout).lower() == "per_layer"):
+                    remote_backend = MappedStorage(remote_backend, mapper)
 
             base_storage = V1LayeredStorage(local_backend, remote_backend, layer_split_front=front_n)
 
