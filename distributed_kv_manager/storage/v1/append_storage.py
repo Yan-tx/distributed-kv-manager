@@ -216,6 +216,83 @@ class RadixAppendStorage(AbstractStorage):
             logger.error("Append upload failed for %s: %s", file_path, exc)
             return False
 
+    def upload_batch(self, records: list[tuple[str, bytes]]) -> list[bool]:
+        if not records:
+            return []
+        if self._async_writes:
+            results: list[bool] = []
+            with self._queue_cv:
+                for file_path, data in records:
+                    try:
+                        path_bytes = file_path.encode("utf-8")
+                        crc32 = zlib.crc32(data) & 0xFFFFFFFF
+                        self._queue.append(
+                            _AppendRecord(
+                                file_path=file_path,
+                                path_bytes=path_bytes,
+                                data=data,
+                                crc32=crc32,
+                            )
+                        )
+                        results.append(True)
+                    except Exception:
+                        results.append(False)
+                self._queue_cv.notify()
+            return results
+
+        grouped: dict[str, list[tuple[int, _AppendRecord]]] = {}
+        results = [False] * len(records)
+        for idx, (file_path, data) in enumerate(records):
+            try:
+                path_bytes = file_path.encode("utf-8")
+                crc32 = zlib.crc32(data) & 0xFFFFFFFF
+                rec = _AppendRecord(
+                    file_path=file_path,
+                    path_bytes=path_bytes,
+                    data=data,
+                    crc32=crc32,
+                )
+                data_file = self._get_data_file(file_path)
+                grouped.setdefault(data_file, []).append((idx, rec))
+            except Exception:
+                results[idx] = False
+
+        for data_file, items in grouped.items():
+            try:
+                state = self._get_state(data_file, create=True)
+                if state is None:
+                    continue
+                with state.lock:
+                    state.handle.seek(0, os.SEEK_END)
+                    for idx, rec in items:
+                        header = self.HEADER_STRUCT.pack(
+                            self.MAGIC,
+                            self.VERSION,
+                            len(rec.path_bytes),
+                            len(rec.data),
+                            rec.crc32,
+                        )
+                        record_start = state.handle.tell()
+                        state.handle.write(header)
+                        state.handle.write(rec.path_bytes)
+                        state.handle.write(rec.data)
+                        data_offset = (
+                            record_start + self.HEADER_SIZE + len(rec.path_bytes)
+                        )
+                        state.index[rec.file_path] = _RecordInfo(
+                            offset=data_offset,
+                            size=len(rec.data),
+                            crc32=rec.crc32,
+                        )
+                        results[idx] = True
+                    if self._flush_writes or self._fsync_writes:
+                        state.handle.flush()
+                    if self._fsync_writes:
+                        os.fsync(state.handle.fileno())
+            except Exception as exc:
+                logger.error("Append batch upload failed for %s: %s", data_file, exc)
+        return results
+
     def _write_record_sync(
         self, file_path: str, path_bytes: bytes, data: bytes, crc32: int
     ) -> None:

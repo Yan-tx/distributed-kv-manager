@@ -35,6 +35,34 @@ def _truthy(val: str | None) -> bool:
     return str(val).lower() in {"1", "true", "yes", "on"}
 
 
+def _patch_vllm_exports() -> None:
+    try:
+        import importlib
+        import vllm  # type: ignore
+    except Exception:
+        return
+    exports = {
+        "__version__": ("vllm.version", "__version__"),
+        "__version_tuple__": ("vllm.version", "__version_tuple__"),
+        "AsyncEngineArgs": ("vllm.engine.arg_utils", "AsyncEngineArgs"),
+        "EngineArgs": ("vllm.engine.arg_utils", "EngineArgs"),
+        "AsyncLLMEngine": ("vllm.engine.async_llm_engine", "AsyncLLMEngine"),
+        "LLMEngine": ("vllm.engine.llm_engine", "LLMEngine"),
+        "LLM": ("vllm.entrypoints.llm", "LLM"),
+        "SamplingParams": ("vllm.sampling_params", "SamplingParams"),
+        "PoolingParams": ("vllm.pooling_params", "PoolingParams"),
+        "ModelRegistry": ("vllm.model_executor.models", "ModelRegistry"),
+    }
+    for name, (module_name, attr_name) in exports.items():
+        try:
+            if hasattr(vllm, name):
+                continue
+            module = importlib.import_module(module_name)
+            setattr(vllm, name, getattr(module, attr_name))
+        except Exception:
+            continue
+
+
 def _inject_minimal() -> None:
     from vllm_adapter import minimal_hooks as mh  # type: ignore
     mh.inject()
@@ -66,6 +94,7 @@ def _main() -> None:
         sys.stderr.write(f"[dkv.sitecustomize] start (mode={mode}) PYTHONPATH entries={len(sys.path)}\n")
     except Exception:
         pass
+    _patch_vllm_exports()
     try:
         if mode in ("auto", "minimal"):
             _inject_minimal()

@@ -27,6 +27,12 @@ class V1Storage:
     def exists(self, file_path: str) -> bool:
         return self._backend.exists(file_path)
 
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
+        batch_fn = getattr(self._backend, "upload_batch", None)
+        if callable(batch_fn):
+            return batch_fn(items)
+        return None
+
     def delete(self, file_path: str) -> bool:
         del_fn = getattr(self._backend, "delete", None)
         if callable(del_fn):

@@ -38,6 +38,7 @@ except Exception:  # pragma: no cover
 
 @dataclass
 class _ReqMeta:
+    req_id: str
     token_ids: torch.Tensor
     slot_mapping: torch.Tensor
     is_store: bool
@@ -48,6 +49,7 @@ class _ReqMeta:
 
     @staticmethod
     def make_meta(
+        req_id: str,
         token_ids: list[int],
         block_ids: list[int],
         block_size: int,
@@ -67,6 +69,7 @@ class _ReqMeta:
         )
         slot_mapping = slot_mapping.flatten()[:valid_num_tokens]
         return _ReqMeta(
+            req_id=req_id,
             token_ids=token_ids_tensor,
             slot_mapping=slot_mapping,
             is_store=is_store,
@@ -86,6 +89,7 @@ class _V1Metadata(KVConnectorMetadata):
 
     def add_request(
         self,
+        req_id: str,
         token_ids: list[int],
         block_ids: list[int],
         block_size: int,
@@ -96,6 +100,7 @@ class _V1Metadata(KVConnectorMetadata):
     ) -> None:
         self.requests.append(
             _ReqMeta.make_meta(
+                req_id,
                 token_ids,
                 block_ids,
                 block_size,
@@ -121,6 +126,15 @@ class _PendingMeta:
     num_tokens: int
     total_size: int
     failed: bool
+
+
+@dataclass
+class _BufferedWrite:
+    req_id: str
+    folder_abs: str
+    rel_path: str
+    data: bytes
+    num_tokens: int
 
 
 # ---------------- Engine (connector) implementation ----------------
@@ -174,6 +188,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_profile = False
         self._radix_profile_every = 1
         self._radix_profile_count = 0
+        self._radix_buffered_writes = False
+        self._radix_buffered_max_bytes = 0
         try:
             from types import SimpleNamespace
 
@@ -304,6 +320,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             except Exception:
                 self._radix_profile_every = 1
 
+            self._radix_buffered_writes = bool(
+                self._get_kv_transfer_value("radix_buffered_writes", False)
+            )
+            self._radix_buffered_max_bytes = self._get_optional_int_config(
+                "radix_buffered_max_bytes"
+            )
+            if self._radix_buffered_max_bytes is None:
+                self._radix_buffered_max_bytes = 0
+
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
             try:
                 endpoints = getattr(
@@ -362,6 +387,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._layer_load_futures: dict[str, list[Any]] = {}
         self._save_futures: list[Any] = []
         self._futures_lock = threading.Lock()
+        self._radix_buffer_lock = threading.Lock()
+        self._radix_buffered_writes_map: dict[str, list[_BufferedWrite]] = {}
+        self._radix_buffered_bytes: dict[str, int] = {}
+        self._radix_buffered_total_bytes = 0
         self._layer_split_front = self._get_optional_int_config("layer_split_front")
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
         self._async_save_workers = self._get_int_config("v1_async_save_workers", 2)
@@ -675,6 +704,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         getattr(new_req, "req_id", None),
                     )
                     meta.add_request(
+                        req_id=req_id,
                         token_ids=aligned_tokens,
                         block_ids=block_ids,
                         block_size=self._block_size,
@@ -700,6 +730,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             False,
                         )
                         meta.add_request(
+                            req_id=req_id,
                             token_ids=aligned_tokens,
                             block_ids=block_ids,
                             block_size=self._block_size,
@@ -726,6 +757,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                                 getattr(new_req, "req_id", None),
                             )
                             meta.add_request(
+                                req_id=req_id,
                                 token_ids=aligned_tokens,
                                 block_ids=block_ids,
                                 block_size=self._block_size,
@@ -766,6 +798,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                                 self._storage_path, match.matched_hash
                             )
                             meta.add_request(
+                                req_id=req_id,
                                 token_ids=raw_tokens[: match.matched_tokens],
                                 block_ids=block_ids,
                                 block_size=self._block_size,
@@ -779,6 +812,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             self._storage_path, match.matched_hash
                         )
                         meta.add_request(
+                            req_id=req_id,
                             token_ids=raw_tokens[: match.matched_tokens],
                             block_ids=block_ids,
                             block_size=self._block_size,
@@ -809,6 +843,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     if end <= start:
                         continue
                     meta.add_request(
+                        req_id=req_id,
                         token_ids=raw_tokens[:end_idx],
                         block_ids=block_ids,
                         block_size=self._block_size,
@@ -819,6 +854,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     )
                 else:
                     meta.add_request(
+                        req_id=req_id,
                         token_ids=raw_tokens[:end_idx],
                         block_ids=block_ids,
                         block_size=self._block_size,
@@ -873,6 +909,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     for f in (getattr(request, "mm_features", []) or [])
                 ]
                 meta.add_request(
+                    req_id=req_id,
                     token_ids=token_ids,
                     block_ids=block_ids,
                     block_size=self._block_size,
@@ -932,6 +969,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     if end <= start:
                         continue
                     meta.add_request(
+                        req_id=req_id,
                         token_ids=raw_tokens_full[:end_idx],
                         block_ids=block_ids_full,
                         block_size=self._block_size,
@@ -943,6 +981,27 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         self._requests_need_load.clear()
         return meta
+
+    def request_finished(
+        self,
+        request: Any,
+        block_ids: list[int],
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if self.role != KVConnectorRole.WORKER:
+            return False, None
+        try:
+            req_id = self._get_req_id(request)
+        except Exception:
+            req_id = ""
+        if req_id:
+            if self._radix_buffered_writes:
+                self._flush_buffered_writes(req_id)
+            self._requests_need_load.pop(req_id, None)
+            self._requests.pop(req_id, None)
+            self._request_block_ids.pop(req_id, None)
+            self._radix_matches.pop(req_id, None)
+        self._finalize_pending_meta()
+        return False, None
 
     # ---------------- helpers ----------------
 
@@ -1595,6 +1654,116 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if not ok:
                 entry.failed = True
 
+    def _buffer_radix_write(
+        self,
+        req_id: str,
+        folder_abs: str,
+        rel_path: str,
+        data: bytes,
+        num_tokens: int,
+    ) -> None:
+        if not req_id:
+            return
+        buffered = _BufferedWrite(
+            req_id=req_id,
+            folder_abs=folder_abs,
+            rel_path=rel_path,
+            data=data,
+            num_tokens=num_tokens,
+        )
+        flush_req = None
+        size = len(data)
+        with self._radix_buffer_lock:
+            self._radix_buffered_writes_map.setdefault(req_id, []).append(buffered)
+            self._radix_buffered_bytes[req_id] = (
+                self._radix_buffered_bytes.get(req_id, 0) + size
+            )
+            self._radix_buffered_total_bytes += size
+            if (
+                self._radix_buffered_max_bytes
+                and self._radix_buffered_total_bytes >= self._radix_buffered_max_bytes
+            ):
+                flush_req = req_id
+        if flush_req:
+            self._flush_buffered_writes(flush_req)
+
+    def _flush_buffered_writes(self, req_id: Optional[str]) -> None:
+        if self._v1_storage is None:
+            with self._radix_buffer_lock:
+                if req_id is None:
+                    self._radix_buffered_writes_map.clear()
+                    self._radix_buffered_bytes.clear()
+                    self._radix_buffered_total_bytes = 0
+                else:
+                    self._radix_buffered_writes_map.pop(req_id, None)
+                    removed = self._radix_buffered_bytes.pop(req_id, 0)
+                    self._radix_buffered_total_bytes = max(
+                        0, self._radix_buffered_total_bytes - removed
+                    )
+            return
+
+        with self._radix_buffer_lock:
+            if req_id is None:
+                buffered = []
+                for _, items in self._radix_buffered_writes_map.items():
+                    buffered.extend(items)
+                self._radix_buffered_writes_map.clear()
+                self._radix_buffered_bytes.clear()
+                self._radix_buffered_total_bytes = 0
+            else:
+                buffered = self._radix_buffered_writes_map.pop(req_id, [])
+                removed = self._radix_buffered_bytes.pop(req_id, 0)
+                self._radix_buffered_total_bytes = max(
+                    0, self._radix_buffered_total_bytes - removed
+                )
+
+        if not buffered:
+            return
+
+        upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
+        results: Optional[list[bool]] = None
+        if callable(upload_batch_fn):
+            try:
+                results = upload_batch_fn(
+                    [(rec.rel_path, rec.data) for rec in buffered]
+                )
+            except Exception:
+                results = None
+        if results is None or len(results) != len(buffered):
+            results = []
+            for rec in buffered:
+                try:
+                    ok = self._v1_storage.upload(rec.rel_path, rec.data)
+                except Exception:
+                    ok = False
+                results.append(ok)
+
+        merged: dict[str, tuple[int, int, bool]] = {}
+        for rec, ok in zip(buffered, results):
+            if not ok:
+                try:
+                    os.makedirs(rec.folder_abs, exist_ok=True)
+                    filename = os.path.join(
+                        rec.folder_abs, os.path.basename(rec.rel_path)
+                    )
+                    with open(filename, "wb") as f:
+                        f.write(rec.data)
+                except Exception:
+                    pass
+            entry = merged.get(rec.folder_abs)
+            if entry is None:
+                merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
+            else:
+                prev_tokens, prev_size, prev_ok = entry
+                merged[rec.folder_abs] = (
+                    max(prev_tokens, rec.num_tokens),
+                    prev_size + len(rec.data),
+                    prev_ok and ok,
+                )
+
+        for folder_abs, (num_tokens, total_size, ok) in merged.items():
+            self._update_pending_meta(folder_abs, num_tokens, total_size, ok)
+
     def _finalize_pending_meta(self) -> None:
         if self._v1_meta is None:
             with self._pending_meta_lock:
@@ -1776,31 +1945,44 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         except Exception:
             data = None
         prof_serialize_end = time.perf_counter() if self._radix_profile else 0.0
+        try:
+            num_tokens = int(req.slot_mapping.numel())
+        except Exception:
+            num_tokens = 0
 
         if self._v1_storage is not None and data is not None:
-            ok = False
-            try:
-                ok = self._v1_storage.upload(rel_path, data)
-            except Exception:
-                ok = False
-            prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
-            file_size = len(data) if data is not None else 0
-            try:
-                num_tokens = int(req.slot_mapping.numel())
-            except Exception:
-                num_tokens = 0
-            self._update_pending_meta(folder_abs, num_tokens, file_size, ok)
-
-            if not ok:
-                filename = self._generate_filename_debug(
-                    layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
+            if self._radix_buffered_writes and req.req_id:
+                self._buffer_radix_write(
+                    req.req_id,
+                    folder_abs,
+                    rel_path,
+                    data,
+                    num_tokens,
                 )
+                prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
+            else:
+                ok = False
                 try:
-                    safetensors.torch.save_file(
-                        {"kv_cache": kv_cache.detach().cpu()}, filename
-                    )
+                    ok = self._v1_storage.upload(rel_path, data)
                 except Exception:
-                    pass
+                    ok = False
+                prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
+                file_size = len(data) if data is not None else 0
+                self._update_pending_meta(folder_abs, num_tokens, file_size, ok)
+
+                if not ok:
+                    filename = self._generate_filename_debug(
+                        layer_name,
+                        req.token_ids,
+                        req.mm_hashes,
+                        folder_abs=folder_abs,
+                    )
+                    try:
+                        safetensors.torch.save_file(
+                            {"kv_cache": kv_cache.detach().cpu()}, filename
+                        )
+                    except Exception:
+                        pass
         else:
             filename = self._generate_filename_debug(
                 layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
@@ -1817,10 +1999,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 file_size = int(os.path.getsize(filename))
             except Exception:
                 file_size = 0
-            try:
-                num_tokens = int(req.slot_mapping.numel())
-            except Exception:
-                num_tokens = 0
             self._update_pending_meta(folder_abs, num_tokens, file_size, True)
 
         if self._radix_profile:
