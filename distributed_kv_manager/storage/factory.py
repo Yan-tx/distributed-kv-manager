@@ -201,9 +201,21 @@ class StorageFactory:
             radix_append = _get("radix_append_storage", False) and radix_enable
             if radix_append:
                 if isinstance(remote_backend, LocalStorage):
+                    flush_writes = bool(_get("radix_append_flush", True))
+                    fsync_writes = bool(_get("radix_append_fsync", False))
+                    async_writes = bool(_get("radix_append_async", False))
+                    batch_bytes = int(_get("radix_append_batch_bytes", 4 * 1024 * 1024))
+                    batch_records = int(_get("radix_append_batch_records", 256))
+                    batch_delay_ms = int(_get("radix_append_batch_delay_ms", 5))
                     remote_backend = RadixAppendStorage(
                         str(remote_dir),
                         layout=append_layout,
+                        flush_writes=flush_writes,
+                        fsync_writes=fsync_writes,
+                        async_writes=async_writes,
+                        batch_max_bytes=batch_bytes,
+                        batch_max_records=batch_records,
+                        batch_max_delay_ms=batch_delay_ms,
                     )
                     remote_backend.is_append_storage = True
                 elif not isinstance(remote_backend, _NoopRemoteStorage):
