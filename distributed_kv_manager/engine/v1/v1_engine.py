@@ -6,6 +6,7 @@ import os
 import threading
 import hashlib
 import sys
+import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -42,6 +43,8 @@ class _ReqMeta:
     is_store: bool
     mm_hashes: list[str]
     folder_abs: Optional[str] = None
+    # radix chunked storage: list of (start, end, hash_hex) with slot_mapping indices
+    radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None
 
     @staticmethod
     def make_meta(
@@ -51,6 +54,7 @@ class _ReqMeta:
         is_store: bool,
         mm_hashes: list[str],
         folder_abs: Optional[str] = None,
+        radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None,
     ) -> "_ReqMeta":
         valid_num_tokens = _align_to_block_size(len(token_ids), block_size)
         token_ids_tensor = torch.tensor(token_ids)[:valid_num_tokens]
@@ -68,6 +72,7 @@ class _ReqMeta:
             is_store=is_store,
             mm_hashes=mm_hashes,
             folder_abs=folder_abs,
+            radix_chunk_ranges=radix_chunk_ranges,
         )
 
 
@@ -87,6 +92,7 @@ class _V1Metadata(KVConnectorMetadata):
         is_store: bool,
         mm_hashes: list[str],
         folder_abs: Optional[str] = None,
+        radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None,
     ) -> None:
         self.requests.append(
             _ReqMeta.make_meta(
@@ -96,6 +102,7 @@ class _V1Metadata(KVConnectorMetadata):
                 is_store,
                 mm_hashes,
                 folder_abs=folder_abs,
+                radix_chunk_ranges=radix_chunk_ranges,
             )
         )
 
@@ -135,6 +142,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_matches: dict[str, _RadixMatch] = {}
         self._pending_meta: dict[str, _PendingMeta] = {}
         self._pending_meta_lock = threading.Lock()
+        self._requests: dict[str, Any] = {}
+        self._request_block_ids: dict[str, list[int]] = {}
 
         self._storage_path = self._resolve_dkv_path(vllm_config) or "/tmp/kvcache/v1"
         logger.info("[v1_engine] dkv_storage_path=%s", self._storage_path)
@@ -161,6 +170,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         }
         self._radix_store_intermediate = True
         self._radix_store_every_n = 1
+        self._radix_chunked_storage = False
+        self._radix_profile = False
+        self._radix_profile_every = 1
+        self._radix_profile_count = 0
         try:
             from types import SimpleNamespace
 
@@ -267,6 +280,29 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 1,
                 self._get_int_config("radix_store_every_n_chunks", 1),
             )
+            radix_append_storage = bool(
+                self._get_kv_transfer_value("radix_append_storage", False)
+            )
+            self._radix_chunked_storage = bool(
+                self._get_kv_transfer_value(
+                    "radix_chunked_storage",
+                    radix_append_storage,
+                )
+            )
+            try:
+                self._radix_profile = bool(
+                    int(os.getenv("DKV_RADIX_PROFILE", "0"))
+                ) or bool(self._get_kv_transfer_value("radix_profile", False))
+            except Exception:
+                self._radix_profile = bool(
+                    self._get_kv_transfer_value("radix_profile", False)
+                )
+            try:
+                self._radix_profile_every = int(
+                    os.getenv("DKV_RADIX_PROFILE_EVERY", "1")
+                )
+            except Exception:
+                self._radix_profile_every = 1
 
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
             try:
@@ -579,22 +615,52 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         blocks: "Any",
         num_external_tokens: int,
     ):
+        # capture full block id list if available (for slot_mapping)
+        try:
+            req_id = self._get_req_id(request)
+        except Exception:
+            req_id = ""
+        if req_id:
+            self._requests[req_id] = request
+        try:
+            block_groups = blocks.get_block_ids() if blocks is not None else None
+        except Exception:
+            block_groups = None
+        block_ids = self._normalize_block_ids(block_groups)
+        if req_id and block_ids:
+            self._merge_block_ids(req_id, block_ids)
         if int(num_external_tokens or 0) > 0:
             self._requests_need_load[getattr(request, "request_id", "")] = request
         return
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         meta = _V1Metadata()
+        processed_req_ids: set[str] = set()
 
         # 新调度请求
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
             token_ids = self._get_prompt_token_ids(new_req)
             mm_hashes = self._get_mm_hashes(new_req)
             req_id = self._get_req_id(new_req)
+            processed_req_ids.add(req_id)
             raw_tokens = token_ids[: max(0, len(token_ids) - 1)]
             if len(raw_tokens) <= 0:
                 continue
-            block_ids = (getattr(new_req, "block_ids", [[0]]) or [[0]])[0]
+            # Prefer full block id list captured earlier; merge any new ids from scheduler output.
+            new_block_ids = self._normalize_block_ids(getattr(new_req, "block_ids", None))
+            block_ids = self._merge_block_ids(req_id, new_block_ids) if new_block_ids else self._request_block_ids.get(req_id, [])
+            if not block_ids:
+                block_ids = [0]
+            scheduled_tokens = int(
+                getattr(scheduler_output, "num_scheduled_tokens", {}).get(req_id, 0)
+            )
+            if scheduled_tokens > 0:
+                scheduled_tokens = _align_to_block_size(
+                    scheduled_tokens, self._block_size
+                )
+            available_tokens = max(0, len(block_ids) * int(self._block_size))
+            if scheduled_tokens > 0:
+                available_tokens = min(available_tokens, scheduled_tokens)
 
             if not self._radix_enable:
                 num_tokens_to_check = _align_to_block_size(
@@ -672,22 +738,54 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if match is None:
                 match = self._radix_match_prefix(raw_tokens, mm_hashes)
 
+            aligned_ranges = (
+                self._radix_build_aligned_ranges(match)
+                if self._radix_chunked_storage
+                else []
+            )
+
             if req_id in self._requests_need_load:
                 if match.matched_tokens > 0 and match.matched_hash:
-                    folder_abs = os.path.join(self._storage_path, match.matched_hash)
                     logger.info(
                         "[v1_engine] build_connector_meta(radix): req=%s -> LOAD prefix=%d",
                         req_id,
                         match.matched_tokens,
                     )
-                    meta.add_request(
-                        token_ids=raw_tokens[: match.matched_tokens],
-                        block_ids=block_ids,
-                        block_size=self._block_size,
-                        is_store=False,
-                        mm_hashes=mm_hashes,
-                        folder_abs=folder_abs,
-                    )
+                    if self._radix_chunked_storage and aligned_ranges:
+                        load_ranges: list[tuple[int, int, str]] = []
+                        for idx, start, end, h in aligned_ranges:
+                            if idx > match.matched_index:
+                                break
+                            if available_tokens and end > available_tokens:
+                                break
+                            if end <= start:
+                                continue
+                            load_ranges.append((start, end, h))
+                        if load_ranges:
+                            folder_abs = os.path.join(
+                                self._storage_path, match.matched_hash
+                            )
+                            meta.add_request(
+                                token_ids=raw_tokens[: match.matched_tokens],
+                                block_ids=block_ids,
+                                block_size=self._block_size,
+                                is_store=False,
+                                mm_hashes=mm_hashes,
+                                folder_abs=folder_abs,
+                                radix_chunk_ranges=load_ranges,
+                            )
+                    else:
+                        folder_abs = os.path.join(
+                            self._storage_path, match.matched_hash
+                        )
+                        meta.add_request(
+                            token_ids=raw_tokens[: match.matched_tokens],
+                            block_ids=block_ids,
+                            block_size=self._block_size,
+                            is_store=False,
+                            mm_hashes=mm_hashes,
+                            folder_abs=folder_abs,
+                        )
 
             store_prefixes = self._radix_select_store_prefixes(match)
             if store_prefixes:
@@ -696,16 +794,38 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     req_id,
                     len(store_prefixes),
                 )
+            ranges_by_hash = {h: (idx, start, end) for idx, start, end, h in aligned_ranges}
             for end_idx, hash_hex in store_prefixes:
+                if available_tokens and end_idx > available_tokens:
+                    continue
                 folder_abs = os.path.join(self._storage_path, hash_hex)
-                meta.add_request(
-                    token_ids=raw_tokens[:end_idx],
-                    block_ids=block_ids,
-                    block_size=self._block_size,
-                    is_store=True,
-                    mm_hashes=mm_hashes,
-                    folder_abs=folder_abs,
-                )
+                if self._radix_chunked_storage and aligned_ranges:
+                    ranged = ranges_by_hash.get(hash_hex)
+                    if ranged is None:
+                        continue
+                    _, start, end = ranged
+                    if available_tokens and end > available_tokens:
+                        continue
+                    if end <= start:
+                        continue
+                    meta.add_request(
+                        token_ids=raw_tokens[:end_idx],
+                        block_ids=block_ids,
+                        block_size=self._block_size,
+                        is_store=True,
+                        mm_hashes=mm_hashes,
+                        folder_abs=folder_abs,
+                        radix_chunk_ranges=[(start, end, hash_hex)],
+                    )
+                else:
+                    meta.add_request(
+                        token_ids=raw_tokens[:end_idx],
+                        block_ids=block_ids,
+                        block_size=self._block_size,
+                        is_store=True,
+                        mm_hashes=mm_hashes,
+                        folder_abs=folder_abs,
+                    )
 
         # 已缓存请求（可选）
         cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
@@ -722,9 +842,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req_ids, resumed, new_block_ids, num_computed = [], [], [], []
 
         for i, req_id in enumerate(req_ids):
-            if not (resumed[i] if i < len(resumed) else False):
-                break
-            if req_id in self._requests_need_load:
+            try:
+                nbids = new_block_ids[i] if i < len(new_block_ids) else None
+                flat = self._normalize_block_ids(nbids)
+                if flat:
+                    self._merge_block_ids(req_id, flat)
+            except Exception:
+                pass
+            is_resumed = resumed[i] if i < len(resumed) else False
+            if is_resumed and req_id in self._requests_need_load:
                 request = self._requests_need_load[req_id]
                 total_tokens = int(
                     (num_computed[i] if i < len(num_computed) else 0)
@@ -737,8 +863,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 token_ids = list(
                     getattr(request, "all_token_ids", [])[:total_tokens]
                 )
-                nbids = new_block_ids[i] if i < len(new_block_ids) else [[0]]
-                block_ids = nbids[0] if nbids else [0]
+                nbids = new_block_ids[i] if i < len(new_block_ids) else None
+                flat = self._normalize_block_ids(nbids)
+                block_ids = self._merge_block_ids(req_id, flat) if flat else self._request_block_ids.get(req_id, [])
+                if not block_ids:
+                    block_ids = [0]
                 mm_hashes = [
                     getattr(f, "identifier", "")
                     for f in (getattr(request, "mm_features", []) or [])
@@ -750,6 +879,67 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     is_store=False,
                     mm_hashes=mm_hashes,
                 )
+
+            # For chunked prefill, continue scheduling radix store as blocks accumulate.
+            if (
+                self._radix_enable
+                and self._radix_chunked_storage
+                and req_id not in processed_req_ids
+            ):
+                req_obj = self._requests.get(req_id)
+                if req_obj is None:
+                    continue
+                token_ids_full = self._get_prompt_token_ids(req_obj)
+                mm_hashes_full = self._get_mm_hashes(req_obj)
+                raw_tokens_full = token_ids_full[: max(0, len(token_ids_full) - 1)]
+                if len(raw_tokens_full) <= 0:
+                    continue
+                block_ids_full = self._request_block_ids.get(req_id, [])
+                if not block_ids_full:
+                    continue
+                available_tokens = max(0, len(block_ids_full) * int(self._block_size))
+                # cap by computed tokens if available
+                try:
+                    total_tokens = int(
+                        (num_computed[i] if i < len(num_computed) else 0)
+                        + getattr(
+                            scheduler_output,
+                            "num_scheduled_tokens",
+                            {},
+                        ).get(req_id, 0)
+                    )
+                except Exception:
+                    total_tokens = 0
+                if total_tokens > 0:
+                    total_tokens = _align_to_block_size(total_tokens, self._block_size)
+                    available_tokens = min(available_tokens, total_tokens)
+                match = self._radix_match_prefix(raw_tokens_full, mm_hashes_full)
+                store_prefixes = self._radix_select_store_prefixes(match)
+                if not store_prefixes:
+                    continue
+                aligned_ranges = self._radix_build_aligned_ranges(match)
+                ranges_by_hash = {h: (idx, start, end) for idx, start, end, h in aligned_ranges}
+                for end_idx, hash_hex in store_prefixes:
+                    if available_tokens and end_idx > available_tokens:
+                        continue
+                    folder_abs = os.path.join(self._storage_path, hash_hex)
+                    ranged = ranges_by_hash.get(hash_hex)
+                    if ranged is None:
+                        continue
+                    _, start, end = ranged
+                    if available_tokens and end > available_tokens:
+                        continue
+                    if end <= start:
+                        continue
+                    meta.add_request(
+                        token_ids=raw_tokens_full[:end_idx],
+                        block_ids=block_ids_full,
+                        block_size=self._block_size,
+                        is_store=True,
+                        mm_hashes=mm_hashes_full,
+                        folder_abs=folder_abs,
+                        radix_chunk_ranges=[(start, end, hash_hex)],
+                    )
 
         self._requests_need_load.clear()
         return meta
@@ -1062,6 +1252,72 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             out.append((end_idx, h))
         return out
 
+    @staticmethod
+    def _normalize_block_ids(raw: Any) -> list[int]:
+        """Flatten nested block id groups into a list[int]."""
+        if raw is None:
+            return []
+        # common shapes: [[...]] or (...) of lists
+        items: list[Any]
+        if isinstance(raw, (list, tuple)):
+            items = list(raw)
+        else:
+            items = [raw]
+        out: list[int] = []
+        for item in items:
+            if isinstance(item, (list, tuple)):
+                for v in item:
+                    try:
+                        out.append(int(v))
+                    except Exception:
+                        continue
+            else:
+                try:
+                    out.append(int(item))
+                except Exception:
+                    continue
+        return out
+
+    def _merge_block_ids(self, req_id: str, new_ids: list[int]) -> list[int]:
+        if not new_ids:
+            return self._request_block_ids.get(req_id, [])
+        existing = self._request_block_ids.get(req_id, [])
+        if not existing:
+            self._request_block_ids[req_id] = list(new_ids)
+            return self._request_block_ids[req_id]
+        # if new_ids already contains existing as prefix, replace with new_ids
+        if len(new_ids) >= len(existing) and new_ids[: len(existing)] == existing:
+            self._request_block_ids[req_id] = list(new_ids)
+            return self._request_block_ids[req_id]
+        # otherwise, append missing ids in order
+        merged = list(existing)
+        seen = set(merged)
+        for bid in new_ids:
+            if bid in seen:
+                continue
+            merged.append(bid)
+            seen.add(bid)
+        self._request_block_ids[req_id] = merged
+        return merged
+
+    def _radix_build_aligned_ranges(
+        self, match: _RadixMatch
+    ) -> list[tuple[int, int, int, str]]:
+        """Build aligned slot-mapping ranges per radix chunk.
+
+        Returns list of (chunk_index, start, end, hash_hex) where start/end
+        are aligned to block_size and refer to indices in slot_mapping.
+        """
+        ranges: list[tuple[int, int, int, str]] = []
+        prev_aligned = 0
+        for i, (end_idx, h) in enumerate(zip(match.chunk_ends, match.chunk_hashes)):
+            aligned_end = _align_to_block_size(end_idx, self._block_size)
+            if aligned_end <= prev_aligned:
+                continue
+            ranges.append((i, prev_aligned, aligned_end, h))
+            prev_aligned = aligned_end
+        return ranges
+
     def _radix_build_chain(
         self, token_ids: list[int], mm_hashes: list[str]
     ) -> tuple[list[int], list[str]]:
@@ -1364,10 +1620,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         layer_name: str,
         kv_cache_layer: torch.Tensor,
         req: _ReqMeta,
+        folder_abs_override: Optional[str] = None,
+        expected_tokens: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         kv_cache = None
-        folder_abs = req.folder_abs or self._generate_foldername_debug(
-            req.token_ids, req.mm_hashes, create_folder=False
+        folder_abs = (
+            folder_abs_override
+            or req.folder_abs
+            or self._generate_foldername_debug(
+                req.token_ids, req.mm_hashes, create_folder=False
+            )
         )
         folder_rel = os.path.basename(folder_abs)
         rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
@@ -1393,6 +1655,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 kv_cache = safetensors.torch.load_file(filename)["kv_cache"]
             except Exception:
                 return None
+        if kv_cache is not None and expected_tokens is not None:
+            try:
+                expected = int(expected_tokens)
+            except Exception:
+                expected = 0
+            if expected > 0:
+                try:
+                    if kv_cache.dim() >= 2 and int(kv_cache.shape[0]) == 2:
+                        if int(kv_cache.shape[1]) > expected:
+                            kv_cache = kv_cache[:, -expected:, ...]
+                    else:
+                        if int(kv_cache.shape[0]) > expected:
+                            kv_cache = kv_cache[-expected:, ...]
+                except Exception:
+                    pass
         try:
             kv_cache = kv_cache.to(
                 device=kv_cache_layer.device, dtype=kv_cache_layer.dtype
@@ -1411,6 +1688,36 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         req: _ReqMeta,
         attn_metadata: Any,
     ) -> None:
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and not req.is_store
+            and req.radix_chunk_ranges
+        ):
+            chunks: list[tuple[int, int, torch.Tensor]] = []
+            for start, end, hash_hex in req.radix_chunk_ranges:
+                if end <= start:
+                    continue
+                folder_abs = os.path.join(self._storage_path, hash_hex)
+                kv_chunk = self._load_layer_kv(
+                    layer_name,
+                    kv_cache_layer,
+                    req,
+                    folder_abs_override=folder_abs,
+                    expected_tokens=end - start,
+                )
+                if kv_chunk is None:
+                    return
+                chunks.append((start, end, kv_chunk))
+            for start, end, kv_chunk in chunks:
+                _inject_kv_into_layer(
+                    kv_cache_layer,
+                    kv_chunk,
+                    req.slot_mapping[start:end],
+                    attn_metadata,
+                )
+            return
+
         kv_cache = self._load_layer_kv(layer_name, kv_cache_layer, req)
         if kv_cache is None:
             return
@@ -1428,12 +1735,33 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata: Any,
         req: _ReqMeta,
     ) -> None:
-        kv_cache = _extract_kv_from_layer(
-            kv_layer, req.slot_mapping, attn_metadata
-        )
+        prof_start = time.perf_counter() if self._radix_profile else 0.0
+        prof_extract_start = prof_start
+        chunk_slot_mapping = req.slot_mapping
         folder_abs = req.folder_abs or self._generate_foldername_debug(
             req.token_ids, req.mm_hashes, create_folder=False
         )
+        chunk_info = ""
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and req.is_store
+            and req.radix_chunk_ranges
+        ):
+            start, end, hash_hex = req.radix_chunk_ranges[0]
+            if end <= start:
+                return
+            chunk_slot_mapping = req.slot_mapping[start:end]
+            folder_abs = os.path.join(self._storage_path, hash_hex)
+            try:
+                chunk_info = f"chunk=[{start},{end})"
+            except Exception:
+                chunk_info = "chunk=?"
+
+        kv_cache = _extract_kv_from_layer(
+            kv_layer, chunk_slot_mapping, attn_metadata
+        )
+        prof_extract_end = time.perf_counter() if self._radix_profile else 0.0
         folder_rel = os.path.basename(folder_abs)
         rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
         logger.info(
@@ -1447,6 +1775,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
         except Exception:
             data = None
+        prof_serialize_end = time.perf_counter() if self._radix_profile else 0.0
 
         if self._v1_storage is not None and data is not None:
             ok = False
@@ -1454,6 +1783,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok = self._v1_storage.upload(rel_path, data)
             except Exception:
                 ok = False
+            prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
             file_size = len(data) if data is not None else 0
             try:
                 num_tokens = int(req.slot_mapping.numel())
@@ -1481,6 +1811,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
             except Exception:
                 pass
+            prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
             file_size = 0
             try:
                 file_size = int(os.path.getsize(filename))
@@ -1491,6 +1822,30 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             except Exception:
                 num_tokens = 0
             self._update_pending_meta(folder_abs, num_tokens, file_size, True)
+
+        if self._radix_profile:
+            self._radix_profile_count += 1
+            if self._radix_profile_count % max(1, self._radix_profile_every) == 0:
+                try:
+                    token_count = int(chunk_slot_mapping.numel())
+                except Exception:
+                    token_count = 0
+                total_ms = (time.perf_counter() - prof_start) * 1000.0
+                extract_ms = (prof_extract_end - prof_extract_start) * 1000.0
+                serialize_ms = (prof_serialize_end - prof_extract_end) * 1000.0
+                upload_ms = (prof_upload_end - prof_serialize_end) * 1000.0
+                bytes_len = len(data) if data is not None else 0
+                logger.info(
+                    "[radix_profile] layer=%s %s tokens=%d bytes=%d extract=%.2fms serialize=%.2fms upload=%.2fms total=%.2fms",
+                    layer_name,
+                    chunk_info,
+                    token_count,
+                    bytes_len,
+                    extract_ms,
+                    serialize_ms,
+                    upload_ms,
+                    total_ms,
+                )
 
     def _generate_foldername_debug(
         self,
