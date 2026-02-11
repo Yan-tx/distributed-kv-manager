@@ -7,6 +7,7 @@ import threading
 import hashlib
 import sys
 import time
+import struct
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -190,6 +191,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_profile_count = 0
         self._radix_buffered_writes = False
         self._radix_buffered_max_bytes = 0
+        self._radix_serialize_format = "safetensors"
         try:
             from types import SimpleNamespace
 
@@ -328,6 +330,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
             if self._radix_buffered_max_bytes is None:
                 self._radix_buffered_max_bytes = 0
+            self._radix_serialize_format = str(
+                self._get_kv_transfer_value("radix_serialize_format", "safetensors")
+            ).lower()
+            if self._radix_serialize_format == "kvbin":
+                self._radix_serialize_format = "raw"
+            if self._radix_serialize_format not in ("safetensors", "raw"):
+                self._radix_serialize_format = "safetensors"
 
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
             try:
@@ -1748,8 +1757,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     )
                     with open(filename, "wb") as f:
                         f.write(rec.data)
-                except Exception:
-                    pass
+            except Exception:
+                pass
             entry = merged.get(rec.folder_abs)
             if entry is None:
                 merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
@@ -1801,28 +1810,43 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
         )
         folder_rel = os.path.basename(folder_abs)
-        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        rel_candidates = self._get_kv_rel_paths(folder_rel, layer_name)
         logger.info(
             "[v1_engine] load path: layer=%s, folder_abs=%s, rel_path=%s",
             layer_name,
             folder_abs,
-            rel_path,
+            rel_candidates[0][0] if rel_candidates else "",
         )
         if self._v1_storage is not None:
             try:
-                raw = self._v1_storage.download(rel_path)
-                if raw is not None:
-                    kv_cache = safetensors.torch.load(raw)["kv_cache"]
+                for rel_path, fmt in rel_candidates:
+                    raw = self._v1_storage.download(rel_path)
+                    if raw is None:
+                        continue
+                    kv_cache = self._deserialize_kv(raw, fmt)
+                    if kv_cache is not None:
+                        break
             except Exception:
                 kv_cache = None
 
         if kv_cache is None:
-            filename = self._generate_filename_debug(
-                layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
-            )
-            try:
-                kv_cache = safetensors.torch.load_file(filename)["kv_cache"]
-            except Exception:
+            for rel_path, fmt in rel_candidates:
+                filename = self._generate_filename_debug(
+                    layer_name,
+                    req.token_ids,
+                    req.mm_hashes,
+                    folder_abs=folder_abs,
+                    ext=self._get_kv_ext(fmt),
+                )
+                try:
+                    with open(filename, "rb") as f:
+                        raw = f.read()
+                    kv_cache = self._deserialize_kv(raw, fmt)
+                except Exception:
+                    kv_cache = None
+                if kv_cache is not None:
+                    break
+            if kv_cache is None:
                 return None
         if kv_cache is not None and expected_tokens is not None:
             try:
@@ -1932,7 +1956,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         )
         prof_extract_end = time.perf_counter() if self._radix_profile else 0.0
         folder_rel = os.path.basename(folder_abs)
-        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        fmt = self._radix_serialize_format
+        data = self._serialize_kv(kv_cache, fmt)
+        if data is None and fmt != "safetensors":
+            fmt = "safetensors"
+            data = self._serialize_kv(kv_cache, fmt)
+        rel_path = os.path.join(folder_rel, f"{layer_name}{self._get_kv_ext(fmt)}")
         logger.info(
             "[v1_engine] save path: layer=%s, folder_abs=%s, rel_path=%s, is_store=%s",
             layer_name,
@@ -1940,10 +1969,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             rel_path,
             req.is_store,
         )
-        try:
-            data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
-        except Exception:
-            data = None
         prof_serialize_end = time.perf_counter() if self._radix_profile else 0.0
         try:
             num_tokens = int(req.slot_mapping.numel())
@@ -1976,21 +2001,26 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         req.token_ids,
                         req.mm_hashes,
                         folder_abs=folder_abs,
+                        ext=self._get_kv_ext(fmt),
                     )
                     try:
-                        safetensors.torch.save_file(
-                            {"kv_cache": kv_cache.detach().cpu()}, filename
-                        )
+                        with open(filename, "wb") as f:
+                            f.write(data)
                     except Exception:
                         pass
         else:
             filename = self._generate_filename_debug(
-                layer_name, req.token_ids, req.mm_hashes, folder_abs=folder_abs
+                layer_name,
+                req.token_ids,
+                req.mm_hashes,
+                folder_abs=folder_abs,
+                ext=self._get_kv_ext(fmt),
             )
             try:
-                safetensors.torch.save_file(
-                    {"kv_cache": kv_cache.detach().cpu()}, filename
-                )
+                if data is None:
+                    raise RuntimeError("serialization failed")
+                with open(filename, "wb") as f:
+                    f.write(data)
             except Exception:
                 pass
             prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
@@ -2131,12 +2161,145 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     except Exception:
                         continue
 
+    def _get_kv_ext(self, fmt: str) -> str:
+        if fmt == "raw":
+            return ".kvbin"
+        return ".safetensors"
+
+    def _get_kv_rel_paths(
+        self, folder_rel: str, layer_name: str
+    ) -> list[tuple[str, str]]:
+        primary_fmt = self._radix_serialize_format
+        rel_primary = os.path.join(
+            folder_rel, f"{layer_name}{self._get_kv_ext(primary_fmt)}"
+        )
+        if primary_fmt == "raw":
+            rel_fallback = os.path.join(folder_rel, f"{layer_name}.safetensors")
+            return [(rel_primary, "raw"), (rel_fallback, "safetensors")]
+        return [(rel_primary, "safetensors")]
+
+    def _serialize_kv(self, kv_cache: torch.Tensor, fmt: str) -> Optional[bytes]:
+        if fmt == "raw":
+            return self._serialize_kv_raw(kv_cache)
+        try:
+            return safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
+        except Exception:
+            return None
+
+    def _deserialize_kv(self, data: bytes, fmt: str) -> Optional[torch.Tensor]:
+        if fmt == "raw":
+            return self._deserialize_kv_raw(data)
+        try:
+            return safetensors.torch.load(data)["kv_cache"]
+        except Exception:
+            return None
+
+    _RAW_MAGIC = b"KVBN"
+    _RAW_VERSION = 1
+    _RAW_HEADER = struct.Struct("<4sBBB")
+    _RAW_DTYPES = {
+        torch.float16: 1,
+        torch.bfloat16: 2,
+        torch.float32: 3,
+        torch.float64: 4,
+        torch.int8: 5,
+        torch.uint8: 6,
+        torch.int16: 7,
+        torch.int32: 8,
+        torch.int64: 9,
+    }
+
+    def _serialize_kv_raw(self, kv_cache: torch.Tensor) -> Optional[bytes]:
+        try:
+            dtype_code = self._RAW_DTYPES.get(kv_cache.dtype)
+            if dtype_code is None:
+                return None
+            cpu = kv_cache.detach().cpu()
+            if not cpu.is_contiguous():
+                cpu = cpu.contiguous()
+            shape = tuple(int(s) for s in cpu.shape)
+            ndims = len(shape)
+            if ndims > 255:
+                return None
+            header = self._RAW_HEADER.pack(
+                self._RAW_MAGIC, self._RAW_VERSION, dtype_code, ndims
+            )
+            if ndims:
+                header += struct.pack("<" + "I" * ndims, *shape)
+            byte_view = cpu.view(torch.uint8)
+            data = byte_view.numpy().tobytes()
+            return header + data
+        except Exception:
+            return None
+
+    def _deserialize_kv_raw(self, data: bytes) -> Optional[torch.Tensor]:
+        try:
+            if len(data) < self._RAW_HEADER.size:
+                return None
+            magic, version, dtype_code, ndims = self._RAW_HEADER.unpack(
+                data[: self._RAW_HEADER.size]
+            )
+            if magic != self._RAW_MAGIC or version != self._RAW_VERSION:
+                return None
+            offset = self._RAW_HEADER.size
+            shape: tuple[int, ...] = ()
+            if ndims:
+                dims_size = 4 * int(ndims)
+                if len(data) < offset + dims_size:
+                    return None
+                shape = struct.unpack(
+                    "<" + "I" * int(ndims), data[offset : offset + dims_size]
+                )
+                offset += dims_size
+            dtype = None
+            for k, v in self._RAW_DTYPES.items():
+                if v == dtype_code:
+                    dtype = k
+                    break
+            if dtype is None:
+                return None
+            expected_elems = 1
+            for s in shape:
+                expected_elems *= int(s)
+            raw = memoryview(data)[offset:]
+            try:
+                t = torch.frombuffer(raw, dtype=dtype)
+                if expected_elems > 0:
+                    t = t[:expected_elems]
+                return t.reshape(shape)
+            except Exception:
+                import numpy as np
+
+                if dtype is torch.bfloat16:
+                    arr = np.frombuffer(raw, dtype=np.uint16, count=expected_elems)
+                    t = torch.from_numpy(arr).view(torch.bfloat16)
+                    return t.reshape(shape)
+                np_dtype_map = {
+                    torch.float16: np.float16,
+                    torch.float32: np.float32,
+                    torch.float64: np.float64,
+                    torch.int8: np.int8,
+                    torch.uint8: np.uint8,
+                    torch.int16: np.int16,
+                    torch.int32: np.int32,
+                    torch.int64: np.int64,
+                }
+                np_dtype = np_dtype_map.get(dtype)
+                if np_dtype is None:
+                    return None
+                arr = np.frombuffer(raw, dtype=np_dtype, count=expected_elems)
+                t = torch.from_numpy(arr)
+                return t.reshape(shape)
+        except Exception:
+            return None
+
     def _generate_filename_debug(
         self,
         layer_name: str,
         token_ids: torch.Tensor,
         mm_hashes: list[str],
         folder_abs: Optional[str] = None,
+        ext: str = ".safetensors",
     ) -> str:
         foldername = folder_abs
         if foldername is None:
@@ -2150,7 +2313,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 os.makedirs(foldername, exist_ok=True)
             except Exception:
                 pass
-        return os.path.join(foldername, f"{layer_name}.safetensors")
+        return os.path.join(foldername, f"{layer_name}{ext}")
 
 
 # ---------------- functional helpers ----------------
