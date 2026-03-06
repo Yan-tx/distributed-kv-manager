@@ -22,7 +22,7 @@ from .base import (
     KVConnectorRole,
 )
 from distributed_kv_manager.config_loader import load_config_from_json
-from distributed_kv_manager.metadata.etcd import KVMetadataManager
+from distributed_kv_manager.metadata.etcd import KVMetadataManager, KVMetadata
 from distributed_kv_manager.metadata.v1.metadata import V1MetadataClient
 from distributed_kv_manager.storage.v1.storage import V1Storage, create_v1_storage
 
@@ -192,6 +192,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_writes = False
         self._radix_buffered_max_bytes = 0
         self._radix_serialize_format = "safetensors"
+        self._radix_offset_meta = False
         try:
             from types import SimpleNamespace
 
@@ -337,6 +338,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._radix_serialize_format = "raw"
             if self._radix_serialize_format not in ("safetensors", "raw"):
                 self._radix_serialize_format = "safetensors"
+            self._radix_offset_meta = bool(
+                self._get_kv_transfer_value("radix_offset_meta", False)
+            )
 
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
             try:
@@ -433,8 +437,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # - 当前实现按 layer_split_front 同步前层/异步后层。
 
         attn_metadata = getattr(forward_context, "attn_metadata", None)
-        if attn_metadata is None:
-            logger.warning("[v1_engine] start_load_kv: attn_metadata is None")
 
         layers = getattr(forward_context, "no_compile_layers", {})
         for req in metadata.requests:
@@ -1757,8 +1759,23 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     )
                     with open(filename, "wb") as f:
                         f.write(rec.data)
-            except Exception:
-                pass
+                except Exception:
+                    pass
+            if ok and self._radix_offset_meta and self._v1_meta is not None:
+                try:
+                    offset_info = self._v1_storage.get_record_info(rec.rel_path)
+                except Exception:
+                    offset_info = None
+                if offset_info is not None:
+                    fmt = "raw" if rec.rel_path.endswith(".kvbin") else "safetensors"
+                    self._store_offset_meta(
+                        rec.rel_path,
+                        os.path.splitext(os.path.basename(rec.rel_path))[0],
+                        rec.num_tokens,
+                        offset_info[0],
+                        offset_info[1],
+                        fmt,
+                    )
             entry = merged.get(rec.folder_abs)
             if entry is None:
                 merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
@@ -1820,7 +1837,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if self._v1_storage is not None:
             try:
                 for rel_path, fmt in rel_candidates:
-                    raw = self._v1_storage.download(rel_path)
+                    raw = None
+                    if self._radix_offset_meta and self._v1_meta is not None:
+                        try:
+                            meta = self._v1_meta.get_metadata(rel_path)
+                        except Exception:
+                            meta = None
+                        info = self._decode_offset_meta(meta) if meta is not None else None
+                        if info is not None:
+                            raw = self._v1_storage.download_by_offset(
+                                rel_path, info[0], info[1]
+                            )
+                            if raw is not None:
+                                fmt = info[2]
+                    if raw is None:
+                        raw = self._v1_storage.download(rel_path)
                     if raw is None:
                         continue
                     kv_cache = self._deserialize_kv(raw, fmt)
@@ -1988,7 +2019,26 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else:
                 ok = False
                 try:
-                    ok = self._v1_storage.upload(rel_path, data)
+                    offset_info = None
+                    if self._radix_offset_meta and self._v1_meta is not None:
+                        try:
+                            offset_info = self._v1_storage.upload_with_info(
+                                rel_path, data
+                            )
+                        except Exception:
+                            offset_info = None
+                    if offset_info is not None:
+                        ok = True
+                        self._store_offset_meta(
+                            rel_path,
+                            layer_name,
+                            num_tokens,
+                            offset_info[0],
+                            offset_info[1],
+                            fmt,
+                        )
+                    else:
+                        ok = self._v1_storage.upload(rel_path, data)
                 except Exception:
                     ok = False
                 prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
@@ -2208,6 +2258,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         torch.int32: 8,
         torch.int64: 9,
     }
+    _OFFSET_META = struct.Struct("<QQB")
+    _OFFSET_FMT = {
+        "safetensors": 0,
+        "raw": 1,
+    }
 
     def _serialize_kv_raw(self, kv_cache: torch.Tensor) -> Optional[bytes]:
         try:
@@ -2292,6 +2347,88 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 return t.reshape(shape)
         except Exception:
             return None
+
+    @staticmethod
+    def _extract_layer_index_from_name(layer_name: str) -> Optional[int]:
+        for marker in ("model.layers.", "layer."):
+            idx = layer_name.find(marker)
+            if idx == -1:
+                continue
+            start = idx + len(marker)
+            end = start
+            length = len(layer_name)
+            while end < length and layer_name[end].isdigit():
+                end += 1
+            if end == start:
+                continue
+            try:
+                return int(layer_name[start:end])
+            except Exception:
+                return None
+        return None
+
+    def _encode_offset_meta(self, offset: int, size: int, fmt: str) -> bytes:
+        fmt_code = self._OFFSET_FMT.get(fmt, 0)
+        return self._OFFSET_META.pack(int(offset), int(size), int(fmt_code))
+
+    def _decode_offset_meta(
+        self, meta: Optional[KVMetadata]
+    ) -> Optional[tuple[int, int, str]]:
+        if meta is None:
+            return None
+        try:
+            length = int(getattr(meta, "ext_data_len", 0) or 0)
+        except Exception:
+            length = 0
+        if length < self._OFFSET_META.size:
+            return None
+        data = getattr(meta, "ext_data", b"")[:length]
+        try:
+            offset, size, fmt_code = self._OFFSET_META.unpack(
+                data[: self._OFFSET_META.size]
+            )
+        except Exception:
+            return None
+        fmt = "raw" if int(fmt_code) == self._OFFSET_FMT.get("raw", 1) else "safetensors"
+        return (int(offset), int(size), fmt)
+
+    def _store_offset_meta(
+        self,
+        rel_path: str,
+        layer_name: str,
+        num_tokens: int,
+        offset: int,
+        size: int,
+        fmt: str,
+    ) -> None:
+        if self._v1_meta is None:
+            return
+        now = int(time.time())
+        expire = int(self._v1_kv_expire_time or 0)
+        session_id = b"v1_external_kv__"
+        layer_id = self._extract_layer_index_from_name(layer_name) or 0
+        token_idx = str(int(num_tokens))[:16]
+        payload = self._encode_offset_meta(offset, size, fmt)
+        meta = KVMetadata(
+            session_id=session_id,
+            layer_id=layer_id,
+            token_idx=token_idx,
+            file_path=rel_path,
+            file_size=int(size),
+            create_time=now,
+            last_access=now,
+            expire_time=expire,
+            replica_locations=[b"", b"", b""],
+            status=1,
+            schema_version=1,
+            ext_flags=1,
+            ext_data=payload,
+            ext_data_len=len(payload),
+        )
+        try:
+            self._v1_meta.put_metadata(meta)
+        except Exception:
+            return
 
     def _generate_filename_debug(
         self,

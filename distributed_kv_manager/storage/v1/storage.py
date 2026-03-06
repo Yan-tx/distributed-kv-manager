@@ -27,6 +27,26 @@ class V1Storage:
     def exists(self, file_path: str) -> bool:
         return self._backend.exists(file_path)
 
+    def upload_with_info(self, file_path: str, data: bytes) -> Optional[tuple[int, int]]:
+        upload_fn = getattr(self._backend, "upload_with_info", None)
+        if callable(upload_fn):
+            return upload_fn(file_path, data)
+        return None
+
+    def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
+        info_fn = getattr(self._backend, "get_record_info", None)
+        if callable(info_fn):
+            return info_fn(file_path)
+        return None
+
+    def download_by_offset(
+        self, file_path: str, offset: int, size: int
+    ) -> Optional[bytes]:
+        download_fn = getattr(self._backend, "download_by_offset", None)
+        if callable(download_fn):
+            return download_fn(file_path, offset, size)
+        return None
+
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
         batch_fn = getattr(self._backend, "upload_batch", None)
         if callable(batch_fn):

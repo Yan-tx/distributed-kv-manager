@@ -38,6 +38,7 @@
     "radix_append_flush": false,
     "radix_buffered_writes": true,
     "radix_serialize_format": "raw",
+    "radix_offset_meta": true,
     "radix_store_every_n_chunks": 4,
     "radix_chunk_punct_token_ids": {
       "sentence_end_file": "configs/radix_sentence_end_token_ids.json",

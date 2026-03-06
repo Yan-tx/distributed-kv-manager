@@ -210,11 +210,25 @@ class RadixAppendStorage(AbstractStorage):
                     self._queue.append(record)
                     self._queue_cv.notify()
                 return True
-            self._write_record_sync(file_path, path_bytes, data, crc32)
+            _ = self._write_record_sync(file_path, path_bytes, data, crc32)
             return True
         except Exception as exc:
             logger.error("Append upload failed for %s: %s", file_path, exc)
             return False
+
+    def upload_with_info(
+        self, file_path: str, data: bytes
+    ) -> Optional[tuple[int, int]]:
+        try:
+            path_bytes = file_path.encode("utf-8")
+            crc32 = zlib.crc32(data) & 0xFFFFFFFF
+            if self._async_writes:
+                return None
+            offset = self._write_record_sync(file_path, path_bytes, data, crc32)
+            return (offset, len(data))
+        except Exception as exc:
+            logger.error("Append upload_with_info failed for %s: %s", file_path, exc)
+            return None
 
     def upload_batch(self, records: list[tuple[str, bytes]]) -> list[bool]:
         if not records:
@@ -295,7 +309,7 @@ class RadixAppendStorage(AbstractStorage):
 
     def _write_record_sync(
         self, file_path: str, path_bytes: bytes, data: bytes, crc32: int
-    ) -> None:
+    ) -> int:
         prof = os.getenv("DKV_RADIX_PROFILE", "0") == "1"
         prof_start = time.perf_counter() if prof else 0.0
         data_file = self._get_data_file(file_path)
@@ -333,6 +347,39 @@ class RadixAppendStorage(AbstractStorage):
                 len(data),
                 elapsed_ms,
             )
+        return data_offset
+
+    def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
+        data_file = self._get_data_file(file_path)
+        state = self._get_state(data_file, create=False)
+        if state is None:
+            return None
+        self._ensure_index_loaded(state)
+        info = state.index.get(file_path)
+        if info is None:
+            return None
+        return (info.offset, info.size)
+
+    def download_by_offset(
+        self, file_path: str, offset: int, size: int
+    ) -> Optional[bytes]:
+        data_file = self._get_data_file(file_path)
+        state = self._get_state(data_file, create=False)
+        if state is None:
+            return None
+        if size <= 0:
+            return None
+        with state.lock:
+            try:
+                state.handle.seek(int(offset))
+                data = state.handle.read(int(size))
+            except Exception:
+                return None
+        if len(data) != int(size):
+            return None
+        if self._validate_crc:
+            pass
+        return data
 
     def _writer_loop(self) -> None:
         while True:
