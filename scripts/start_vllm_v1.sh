@@ -25,6 +25,7 @@ export VLLM_USE_V1=${VLLM_USE_V1:-0}
 export KV_FORCE_CHUNKED_PREFILL=${KV_FORCE_CHUNKED_PREFILL:-1}
 export KV_MAX_NUM_BATCHED_TOKENS=${KV_MAX_NUM_BATCHED_TOKENS:-16}
 export KV_MAX_NUM_SEQS=${KV_MAX_NUM_SEQS:-4}
+export KV_MAX_MODEL_LEN=${KV_MAX_MODEL_LEN:-2048}
 
 export PYTHONPATH="${ROOT_DIR}:${PYTHONPATH:-}"
 export KV_DEBUG_DUMP=${KV_DEBUG_DUMP:-1}
@@ -38,7 +39,7 @@ if [[ "${USE_VLLM_V1}" == "1" ]]; then
     --model /tmp/ckpt/Qwen3-0.6B \
     --port "${PORT}" \
     --enable-prefix-caching \
-    --max-model-len 512 \
+    --max-model-len "${KV_MAX_MODEL_LEN}" \
     --gpu-memory-utilization 0.7 \
     --max-num-batched-tokens "${KV_MAX_NUM_BATCHED_TOKENS}" \
     --max-num-seqs "${KV_MAX_NUM_SEQS}" \
