@@ -3,6 +3,7 @@ import time
 import threading
 import os
 import json
+import logging
 from dataclasses import dataclass
 from typing import List, Optional, Dict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,6 +25,7 @@ METADATA_HEADER = b"KVMD"
 METADATA_VERSION = 1
 HEADER_SIZE = 8  # METADATA_HEADER (4 bytes) + METADATA_VERSION (4 bytes)
 METADATA_SIZE = 320  # KVMetadata 序列化后的大小
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -175,7 +177,9 @@ class EtcdConnectionPool:
             if MockEtcd3Client is not None:
                 mock_client = MockEtcd3Client()
                 self.clients["mock"] = mock_client
-                print("[EtcdConnectionPool] Using MockEtcd3Client fallback (no etcd3)")
+                logger.debug(
+                    "[EtcdConnectionPool] Using MockEtcd3Client fallback (no etcd3)"
+                )
                 return
             raise RuntimeError("etcd3 module not available and no mock client!")
         for ep in self.endpoints:
@@ -184,9 +188,9 @@ class EtcdConnectionPool:
                 client = etcd3.client(host=host, port=int(port))  # type: ignore[attr-defined]
                 client.status()
                 self.clients[ep] = client
-                print(f"[EtcdConnectionPool] Connected to etcd {ep}")
+                logger.debug("[EtcdConnectionPool] Connected to etcd %s", ep)
             except Exception as e:
-                print(f"[EtcdConnectionPool] Failed to connect {ep}: {e}")
+                logger.debug("[EtcdConnectionPool] Failed to connect %s: %s", ep, e)
                 self.clients[ep] = None
 
         if not any(self.clients.values()):
@@ -194,7 +198,7 @@ class EtcdConnectionPool:
             if MockEtcd3Client is not None:
                 mock_client = MockEtcd3Client()
                 self.clients["mock"] = mock_client
-                print("[EtcdConnectionPool] Using MockEtcd3Client fallback")
+                logger.debug("[EtcdConnectionPool] Using MockEtcd3Client fallback")
             else:
                 raise RuntimeError("No available etcd endpoints!")
 
@@ -245,15 +249,23 @@ class EtcdConnectionPool:
                     if etcd3 is None:
                         # 保守处理：若无 etcd3，使用 mock
                         self.clients[endpoint] = MockEtcd3Client() if MockEtcd3Client is not None else None
-                        print(f"[EtcdConnectionPool] Reconnected (mock) to {endpoint}")
+                        logger.debug(
+                            "[EtcdConnectionPool] Reconnected (mock) to %s", endpoint
+                        )
                     else:
                         host, port = endpoint.split(":")
                         client = etcd3.client(host=host, port=int(port))  # type: ignore[attr-defined]
                         client.status()
                         self.clients[endpoint] = client
-                        print(f"[EtcdConnectionPool] Reconnected to etcd {endpoint}")
+                        logger.debug(
+                            "[EtcdConnectionPool] Reconnected to etcd %s", endpoint
+                        )
                 except Exception as e:
-                    print(f"[EtcdConnectionPool] Failed to reconnect {endpoint}: {e}")
+                    logger.debug(
+                        "[EtcdConnectionPool] Failed to reconnect %s: %s",
+                        endpoint,
+                        e,
+                    )
                     self.clients[endpoint] = None
 
 
@@ -285,7 +297,9 @@ class KVMetadataManager:
                 return operation(client, *args, **kwargs)
             except Exception as e:
                 last_exception = e
-                print(f"Operation failed on {getattr(client, '_url', '?')}: {e}")
+                logger.debug(
+                    "Operation failed on %s: %s", getattr(client, "_url", "?"), e
+                )
                 continue
 
         raise last_exception or RuntimeError("Operation failed on all etcd nodes")
@@ -298,7 +312,7 @@ class KVMetadataManager:
             # 单节点写入
             def _put(client: Etcd3Client) -> None:
                 full_key = f"{self.prefix}/{clean_key}"
-                print(f"写入元数据: {full_key}")
+                logger.debug("写入元数据: %s", full_key)
                 client.put(full_key, meta.pack())
 
             self._execute_with_failover(_put)
@@ -310,7 +324,7 @@ class KVMetadataManager:
         """通过完整 etcd key 获取元数据。"""
 
         def _get(client: Etcd3Client):
-            print(f"尝试获取元数据，完整键: {full_key}")
+            logger.debug("尝试获取元数据，完整键: %s", full_key)
             value, _ = client.get(full_key)
             return value
 
@@ -325,7 +339,7 @@ class KVMetadataManager:
         def _get(client: Etcd3Client):
             clean_key = key.lstrip("/")
             full_key = f"{self.prefix}/{clean_key}"
-            print(f"尝试获取元数据，键: {full_key}")
+            logger.debug("尝试获取元数据，键: %s", full_key)
             value, _ = client.get(full_key)
             return value
 
@@ -389,24 +403,30 @@ class KVMetadataManager:
                 failed_operations.append((clients[i], e))
 
         if failed_operations:
-            print(
-                f"Failed to replicate operation to {len(failed_operations)} nodes:"
+            logger.debug(
+                "Failed to replicate operation to %d nodes:",
+                len(failed_operations),
             )
             for client, error in failed_operations:
-                print(f"  {getattr(client, '_url', '?')}: {error}")
+                logger.debug("  %s: %s", getattr(client, "_url", "?"), error)
 
     def _safe_put(self, client: Etcd3Client, key: str, value: bytes) -> None:
         try:
             client.put(key, value)
         except Exception as e:
-            print(f"Failed to put {key} to {getattr(client, '_url', '?')}: {e}")
+            logger.debug("Failed to put %s to %s: %s", key, getattr(client, "_url", "?"), e)
             raise
 
     def _safe_delete(self, client: Etcd3Client, key: str) -> None:
         try:
             client.delete(key)
         except Exception as e:
-            print(f"Failed to delete {key} from {getattr(client, '_url', '?')}: {e}")
+            logger.debug(
+                "Failed to delete %s from %s: %s",
+                key,
+                getattr(client, "_url", "?"),
+                e,
+            )
             raise
 
     def watch_metadata(self, key: str, callback) -> None:
@@ -451,7 +471,9 @@ class KVMetadataManager:
                 return metadata
             return None
         except Exception as e:
-            print(f"Failed to extract embedded metadata from {file_path}: {e}")
+            logger.debug(
+                "Failed to extract embedded metadata from %s: %s", file_path, e
+            )
             return None
 
     def write_metadata_to_etcd(self, metadata_dict: Dict[str, KVMetadata]) -> None:
@@ -460,9 +482,11 @@ class KVMetadataManager:
             try:
                 key = file_path
                 self.put_metadata(key, metadata)
-                print(f"Successfully wrote metadata for {file_path} to etcd")
+                logger.debug("Successfully wrote metadata for %s to etcd", file_path)
             except Exception as e:
-                print(f"Failed to write metadata for {file_path} to etcd: {e}")
+                logger.debug(
+                    "Failed to write metadata for %s to etcd: %s", file_path, e
+                )
 
     def scan_all_metadata_keys(self) -> List[str]:
         """
@@ -479,20 +503,18 @@ class KVMetadataManager:
                     key = meta.key.decode("utf-8")
                     if key.startswith(self.prefix):
                         keys.append(key)
-                        print(f"发现元数据 key: {key}")
+                        logger.debug("发现元数据 key: %s", key)
             except Exception as e:
-                print(f"Failed to scan metadata keys: {e}")
-                import traceback
-
-                traceback.print_exc()
+                logger.debug("Failed to scan metadata keys: %s", e, exc_info=True)
             return keys
 
         try:
             return self._execute_with_failover(_scan)
         except Exception as e:
-            print(f"Failed to scan metadata keys with failover: {e}")
-            import traceback
-
-            traceback.print_exc()
+            logger.debug(
+                "Failed to scan metadata keys with failover: %s",
+                e,
+                exc_info=True,
+            )
             return []
 
