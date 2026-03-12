@@ -165,6 +165,9 @@ class StorageFactory:
             local_dir = _get("local_dir", "/tmp/kvcache")
             remote_dir = _get("remote_dir", _get("crail_dir", "/crail/kvcache"))
             front_n = _get("layer_split_front", None)
+            stage_remote_to_local = bool(
+                _get("layer_stage_remote_to_local", True)
+            )
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
             append_layout = _get("radix_append_layout", "per_layer")
@@ -207,6 +210,7 @@ class StorageFactory:
                     batch_bytes = int(_get("radix_append_batch_bytes", 4 * 1024 * 1024))
                     batch_records = int(_get("radix_append_batch_records", 256))
                     batch_delay_ms = int(_get("radix_append_batch_delay_ms", 5))
+                    dedupe_writes = bool(_get("radix_append_dedupe", True))
                     remote_backend = RadixAppendStorage(
                         str(remote_dir),
                         layout=append_layout,
@@ -216,6 +220,7 @@ class StorageFactory:
                         batch_max_bytes=batch_bytes,
                         batch_max_records=batch_records,
                         batch_max_delay_ms=batch_delay_ms,
+                        enable_dedupe=dedupe_writes,
                     )
                     remote_backend.is_append_storage = True
                 elif not isinstance(remote_backend, _NoopRemoteStorage):
@@ -231,7 +236,12 @@ class StorageFactory:
                 if not (radix_append and str(append_layout).lower() == "per_layer"):
                     remote_backend = MappedStorage(remote_backend, mapper)
 
-            base_storage = V1LayeredStorage(local_backend, remote_backend, layer_split_front=front_n)
+            base_storage = V1LayeredStorage(
+                local_backend,
+                remote_backend,
+                layer_split_front=front_n,
+                stage_remote_to_local=stage_remote_to_local,
+            )
 
         else:
             raise ValueError(f"Unsupported storage type: {storage_type}")

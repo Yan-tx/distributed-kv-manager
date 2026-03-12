@@ -29,10 +29,15 @@ class V1LayeredStorage(AbstractStorage):
         local_tier: AbstractStorage,
         remote_tier: AbstractStorage,
         layer_split_front: Optional[int] = None,
+        stage_remote_to_local: bool = False,
     ) -> None:
         self._local = local_tier
         self._remote = remote_tier
         self._front_n = layer_split_front
+        # Enable read-through local staging for non-front layers.
+        # This keeps "front layers local + full remote" while allowing
+        # remote KV to be progressively populated into local tier.
+        self._stage_remote_to_local = bool(stage_remote_to_local)
 
     # -------- helpers --------
 
@@ -98,8 +103,13 @@ class V1LayeredStorage(AbstractStorage):
         return bool(remote_ok and local_ok)
 
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
-        """优先从本地读取被缓存的层，否则回退到远端。"""
-        if self._should_use_local(file_path):
+        """优先从本地读取被缓存的层，否则回退到远端。
+
+        当启用 `_stage_remote_to_local` 时，非前层也会先尝试本地；
+        若远端命中则异步语义上进行读回填（这里用同步 best-effort 写入）。
+        """
+        use_local = self._should_use_local(file_path) or self._stage_remote_to_local
+        if use_local:
             data = self._local.download(file_path)
             if data is not None:
                 logger.debug("V1LayeredStorage.download hit local for %s", file_path)
@@ -109,13 +119,80 @@ class V1LayeredStorage(AbstractStorage):
         data = self._remote.download(file_path)
         if data is not None:
             logger.debug("V1LayeredStorage.download hit remote for %s", file_path)
+            if self._stage_remote_to_local:
+                try:
+                    _ = self._local.upload(file_path, data)
+                except Exception:
+                    pass
         return data
 
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
         """本地/远端只要有一个存在即认为存在。"""
-        if self._should_use_local(file_path) and self._local.exists(file_path):
+        use_local = self._should_use_local(file_path) or self._stage_remote_to_local
+        if use_local and self._local.exists(file_path):
             return True
         return self._remote.exists(file_path)
+
+    # -------- staging helpers --------
+    def stage_remote_to_local(self, file_path: str) -> bool:
+        """Best-effort stage: ensure data is present in local tier.
+
+        Returns True if local already had the file or stage succeeds.
+        """
+        if not self._stage_remote_to_local:
+            return False
+        if self._local.exists(file_path):
+            return True
+        data = self._remote.download(file_path)
+        if data is None:
+            return False
+        try:
+            return bool(self._local.upload(file_path, data))
+        except Exception:
+            return False
+
+    def stage_remote_to_local_batch(
+        self, file_paths: list[str]
+    ) -> list[bool]:
+        if not file_paths:
+            return []
+        if not self._stage_remote_to_local:
+            return [False] * len(file_paths)
+
+        missing_idx: list[int] = []
+        results = [False] * len(file_paths)
+        for i, p in enumerate(file_paths):
+            try:
+                if self._local.exists(p):
+                    results[i] = True
+                else:
+                    missing_idx.append(i)
+            except Exception:
+                missing_idx.append(i)
+
+        if not missing_idx:
+            return results
+
+        missing_paths = [file_paths[i] for i in missing_idx]
+        raw_list: Optional[list[Optional[bytes]]] = None
+        batch_fn = getattr(self._remote, "download_batch", None)
+        if callable(batch_fn):
+            try:
+                raw_list = batch_fn(missing_paths)
+            except Exception:
+                raw_list = None
+        if raw_list is None or len(raw_list) != len(missing_paths):
+            raw_list = [self._remote.download(p) for p in missing_paths]
+
+        for idx, raw in zip(missing_idx, raw_list):
+            if raw is None:
+                results[idx] = False
+                continue
+            try:
+                results[idx] = bool(self._local.upload(file_paths[idx], raw))
+            except Exception:
+                results[idx] = False
+        return results
 
     def pack_kv_data(  # type: ignore[override]
         self,

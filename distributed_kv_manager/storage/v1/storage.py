@@ -21,8 +21,38 @@ class V1Storage:
     def upload(self, file_path: str, data: bytes) -> bool:
         return self._backend.upload(file_path, data)
 
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
+        fn = getattr(self._backend, "upload_batch", None)
+        if callable(fn):
+            return fn(items)
+        return None
+
     def download(self, file_path: str) -> Optional[bytes]:
         return self._backend.download(file_path)
+
+    def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
+        fn = getattr(self._backend, "download_batch", None)
+        if callable(fn):
+            return fn(file_paths)
+        return None
+
+    def stage_remote_to_local(self, file_path: str) -> bool:
+        fn = getattr(self._backend, "stage_remote_to_local", None)
+        if callable(fn):
+            try:
+                return bool(fn(file_path))
+            except Exception:
+                return False
+        return False
+
+    def stage_remote_to_local_batch(self, file_paths: list[str]) -> Optional[list[bool]]:
+        fn = getattr(self._backend, "stage_remote_to_local_batch", None)
+        if callable(fn):
+            try:
+                return fn(file_paths)
+            except Exception:
+                return None
+        return None
 
     def exists(self, file_path: str) -> bool:
         return self._backend.exists(file_path)

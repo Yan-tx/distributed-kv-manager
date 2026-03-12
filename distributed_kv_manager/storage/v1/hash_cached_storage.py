@@ -114,6 +114,57 @@ class V1HashCachedStorage(AbstractStorage):
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
         return self._backend.exists(file_path)
 
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
+        fn = getattr(self._backend, "upload_batch", None)
+        if not callable(fn):
+            return None
+        results = fn(items)
+        if results is None or len(results) != len(items):
+            return results
+        for (path, data), ok in zip(items, results):
+            if ok:
+                self._cache.put(path, data)
+        return results
+
+    def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
+        fn = getattr(self._backend, "download_batch", None)
+        if not callable(fn):
+            return None
+        outs = fn(file_paths)
+        if outs is None or len(outs) != len(file_paths):
+            return outs
+        for p, data in zip(file_paths, outs):
+            if data is not None:
+                self._cache.put(p, data)
+        return outs
+
+    def stage_remote_to_local(self, file_path: str) -> bool:
+        fn = getattr(self._backend, "stage_remote_to_local", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(file_path))
+        except Exception:
+            return False
+
+    def stage_remote_to_local_batch(self, file_paths: list[str]) -> Optional[list[bool]]:
+        fn = getattr(self._backend, "stage_remote_to_local_batch", None)
+        if callable(fn):
+            try:
+                return fn(file_paths)
+            except Exception:
+                return None
+        single_fn = getattr(self._backend, "stage_remote_to_local", None)
+        if not callable(single_fn):
+            return None
+        out: list[bool] = []
+        for p in file_paths:
+            try:
+                out.append(bool(single_fn(p)))
+            except Exception:
+                out.append(False)
+        return out
+
     # ----- v0 兼容接口：直接委托给后端 -----
     def pack_kv_data(  # type: ignore[override]
         self,

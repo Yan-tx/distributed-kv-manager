@@ -14,10 +14,10 @@ import struct
 import threading
 import zlib
 import time
+import hashlib
 from collections import deque
 from dataclasses import dataclass
 from collections import OrderedDict
-from dataclasses import dataclass
 from typing import Optional, Tuple, Dict
 
 import torch
@@ -51,6 +51,7 @@ class _FileState:
         self.path = path
         self.lock = threading.Lock()
         self.index: Dict[str, _RecordInfo] = {}
+        self.dedupe: Dict[bytes, _RecordInfo] = {}
         self.index_loaded = False
         self.handle = open(path, "a+b")
 
@@ -68,6 +69,9 @@ class RadixAppendStorage(AbstractStorage):
     VERSION = 1
     HEADER_STRUCT = struct.Struct("<4sIIQI")
     HEADER_SIZE = HEADER_STRUCT.size
+    ALIAS_MAGIC = b"AREF"
+    ALIAS_STRUCT = struct.Struct("<4sQII")
+    ALIAS_SIZE = ALIAS_STRUCT.size
     DATA_FILENAME = "__append__.kvlog"
 
     def __init__(
@@ -82,6 +86,7 @@ class RadixAppendStorage(AbstractStorage):
         batch_max_records: int = 256,
         batch_max_delay_ms: int = 5,
         layout: str = "per_layer",
+        enable_dedupe: bool = False,
     ) -> None:
         self.base_dir = base_dir
         self.is_append_storage = True
@@ -97,6 +102,10 @@ class RadixAppendStorage(AbstractStorage):
         if self._layout not in ("per_hash", "per_layer"):
             logger.warning("未知的 layout=%s，回退到 per_layer", self._layout)
             self._layout = "per_layer"
+        # Optional append dedupe (only effective in per_layer layout):
+        # when payload bytes already exist in a layer log, append a compact
+        # alias record instead of writing the full payload again.
+        self._enable_dedupe = bool(enable_dedupe) and self._layout == "per_layer"
         self._states: "OrderedDict[str, _FileState]" = OrderedDict()
         self._states_lock = threading.Lock()
         self._queue: deque[_AppendRecord] = deque()
@@ -157,6 +166,88 @@ class RadixAppendStorage(AbstractStorage):
                 old_state.close()
             return state
 
+    @staticmethod
+    def _digest_bytes(data: bytes) -> bytes:
+        # 16B digest keeps map compact while collision risk remains negligible.
+        return hashlib.blake2b(data, digest_size=16).digest()
+
+    def _write_alias_record_locked(
+        self,
+        state: _FileState,
+        file_path: str,
+        path_bytes: bytes,
+        target: _RecordInfo,
+    ) -> None:
+        payload = self.ALIAS_STRUCT.pack(
+            self.ALIAS_MAGIC,
+            int(target.offset),
+            int(target.size),
+            int(target.crc32),
+        )
+        header = self.HEADER_STRUCT.pack(
+            self.MAGIC,
+            self.VERSION,
+            len(path_bytes),
+            len(payload),
+            0,
+        )
+        state.handle.write(header)
+        state.handle.write(path_bytes)
+        state.handle.write(payload)
+        state.index[file_path] = _RecordInfo(
+            offset=int(target.offset),
+            size=int(target.size),
+            crc32=int(target.crc32),
+        )
+
+    def _write_data_record_locked(
+        self,
+        state: _FileState,
+        file_path: str,
+        path_bytes: bytes,
+        data: bytes,
+        crc32: int,
+    ) -> _RecordInfo:
+        header = self.HEADER_STRUCT.pack(
+            self.MAGIC,
+            self.VERSION,
+            len(path_bytes),
+            len(data),
+            crc32,
+        )
+        record_start = state.handle.tell()
+        state.handle.write(header)
+        state.handle.write(path_bytes)
+        state.handle.write(data)
+        data_offset = record_start + self.HEADER_SIZE + len(path_bytes)
+        info = _RecordInfo(offset=data_offset, size=len(data), crc32=crc32)
+        state.index[file_path] = info
+        return info
+
+    def _append_record_locked(self, state: _FileState, rec: _AppendRecord) -> None:
+        digest: Optional[bytes] = None
+        if self._enable_dedupe and rec.data:
+            digest = self._digest_bytes(rec.data)
+            existed = state.dedupe.get(digest)
+            if existed is not None and int(existed.size) == len(rec.data):
+                self._write_alias_record_locked(
+                    state,
+                    rec.file_path,
+                    rec.path_bytes,
+                    existed,
+                )
+                return
+
+        info = self._write_data_record_locked(
+            state,
+            rec.file_path,
+            rec.path_bytes,
+            rec.data,
+            rec.crc32,
+        )
+        if digest is not None:
+            state.dedupe[digest] = info
+
     def _ensure_index_loaded(self, state: _FileState) -> None:
         if state.index_loaded:
             return
@@ -173,24 +264,54 @@ class RadixAppendStorage(AbstractStorage):
                     magic, version, path_len, data_len, crc32 = self.HEADER_STRUCT.unpack(
                         header
                     )
-                    if magic != self.MAGIC or version != self.VERSION:
+                    if magic != self.MAGIC or version <= 0:
                         break
                     path_bytes = state.handle.read(path_len)
                     if len(path_bytes) < path_len:
                         break
                     data_offset = state.handle.tell()
-                    state.handle.seek(data_len, os.SEEK_CUR)
-                    if state.handle.tell() < data_offset + data_len:
-                        break
                     try:
                         key = path_bytes.decode("utf-8")
                     except UnicodeDecodeError:
                         break
-                    state.index[key] = _RecordInfo(
+                    # Compact alias record: payload points to existing bytes.
+                    if data_len == self.ALIAS_SIZE:
+                        payload = state.handle.read(data_len)
+                        if len(payload) < data_len:
+                            break
+                        try:
+                            amagic, target_off, target_size, target_crc = (
+                                self.ALIAS_STRUCT.unpack(payload)
+                            )
+                        except Exception:
+                            amagic = b""
+                            target_off = 0
+                            target_size = 0
+                            target_crc = 0
+                        if amagic == self.ALIAS_MAGIC:
+                            state.index[key] = _RecordInfo(
+                                offset=int(target_off),
+                                size=int(target_size),
+                                crc32=int(target_crc),
+                            )
+                            continue
+                        # Fall back to treating payload as real data.
+                        state.index[key] = _RecordInfo(
+                            offset=data_offset,
+                            size=data_len,
+                            crc32=crc32,
+                        )
+                        continue
+
+                    state.handle.seek(data_len, os.SEEK_CUR)
+                    if state.handle.tell() < data_offset + data_len:
+                        break
+                    info = _RecordInfo(
                         offset=data_offset,
                         size=data_len,
                         crc32=crc32,
                     )
+                    state.index[key] = info
             except Exception as exc:
                 logger.error("Failed to load append index for %s: %s", state.path, exc)
             state.index_loaded = True
@@ -229,7 +350,6 @@ class RadixAppendStorage(AbstractStorage):
         except Exception as exc:
             logger.error("Append upload_with_info failed for %s: %s", file_path, exc)
             return None
-
     def upload_batch(self, records: list[tuple[str, bytes]]) -> list[bool]:
         if not records:
             return []
@@ -238,16 +358,13 @@ class RadixAppendStorage(AbstractStorage):
             with self._queue_cv:
                 for file_path, data in records:
                     try:
-                        path_bytes = file_path.encode("utf-8")
-                        crc32 = zlib.crc32(data) & 0xFFFFFFFF
-                        self._queue.append(
-                            _AppendRecord(
-                                file_path=file_path,
-                                path_bytes=path_bytes,
-                                data=data,
-                                crc32=crc32,
-                            )
+                        record = _AppendRecord(
+                            file_path=file_path,
+                            path_bytes=file_path.encode("utf-8"),
+                            data=data,
+                            crc32=zlib.crc32(data) & 0xFFFFFFFF,
                         )
+                        self._queue.append(record)
                         results.append(True)
                     except Exception:
                         results.append(False)
@@ -258,46 +375,26 @@ class RadixAppendStorage(AbstractStorage):
         results = [False] * len(records)
         for idx, (file_path, data) in enumerate(records):
             try:
-                path_bytes = file_path.encode("utf-8")
-                crc32 = zlib.crc32(data) & 0xFFFFFFFF
                 rec = _AppendRecord(
                     file_path=file_path,
-                    path_bytes=path_bytes,
+                    path_bytes=file_path.encode("utf-8"),
                     data=data,
-                    crc32=crc32,
+                    crc32=zlib.crc32(data) & 0xFFFFFFFF,
                 )
-                data_file = self._get_data_file(file_path)
-                grouped.setdefault(data_file, []).append((idx, rec))
             except Exception:
-                results[idx] = False
+                continue
+            data_file = self._get_data_file(file_path)
+            grouped.setdefault(data_file, []).append((idx, rec))
 
-        for data_file, items in grouped.items():
+        for data_file, recs in grouped.items():
+            state = self._get_state(data_file, create=True)
+            if state is None:
+                continue
             try:
-                state = self._get_state(data_file, create=True)
-                if state is None:
-                    continue
                 with state.lock:
                     state.handle.seek(0, os.SEEK_END)
-                    for idx, rec in items:
-                        header = self.HEADER_STRUCT.pack(
-                            self.MAGIC,
-                            self.VERSION,
-                            len(rec.path_bytes),
-                            len(rec.data),
-                            rec.crc32,
-                        )
-                        record_start = state.handle.tell()
-                        state.handle.write(header)
-                        state.handle.write(rec.path_bytes)
-                        state.handle.write(rec.data)
-                        data_offset = (
-                            record_start + self.HEADER_SIZE + len(rec.path_bytes)
-                        )
-                        state.index[rec.file_path] = _RecordInfo(
-                            offset=data_offset,
-                            size=len(rec.data),
-                            crc32=rec.crc32,
-                        )
+                    for idx, rec in recs:
+                        self._append_record_locked(state, rec)
                         results[idx] = True
                     if self._flush_writes or self._fsync_writes:
                         state.handle.flush()
@@ -316,29 +413,20 @@ class RadixAppendStorage(AbstractStorage):
         state = self._get_state(data_file, create=True)
         if state is None:
             raise RuntimeError("append state unavailable")
-        header = self.HEADER_STRUCT.pack(
-            self.MAGIC,
-            self.VERSION,
-            len(path_bytes),
-            len(data),
-            crc32,
-        )
         with state.lock:
             state.handle.seek(0, os.SEEK_END)
-            record_start = state.handle.tell()
-            state.handle.write(header)
-            state.handle.write(path_bytes)
-            state.handle.write(data)
+            rec = _AppendRecord(
+                file_path=file_path,
+                path_bytes=path_bytes,
+                data=data,
+                crc32=crc32,
+            )
+            self._append_record_locked(state, rec)
+            info = state.index.get(file_path)
             if self._flush_writes or self._fsync_writes:
                 state.handle.flush()
             if self._fsync_writes:
                 os.fsync(state.handle.fileno())
-            data_offset = record_start + self.HEADER_SIZE + len(path_bytes)
-            state.index[file_path] = _RecordInfo(
-                offset=data_offset,
-                size=len(data),
-                crc32=crc32,
-            )
         if prof:
             elapsed_ms = (time.perf_counter() - prof_start) * 1000.0
             logger.info(
@@ -347,7 +435,9 @@ class RadixAppendStorage(AbstractStorage):
                 len(data),
                 elapsed_ms,
             )
-        return data_offset
+        if info is None:
+            raise RuntimeError("append record info missing")
+        return int(info.offset)
 
     def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
         data_file = self._get_data_file(file_path)
@@ -428,25 +518,7 @@ class RadixAppendStorage(AbstractStorage):
                     with state.lock:
                         state.handle.seek(0, os.SEEK_END)
                         for rec in records:
-                            header = self.HEADER_STRUCT.pack(
-                                self.MAGIC,
-                                self.VERSION,
-                                len(rec.path_bytes),
-                                len(rec.data),
-                                rec.crc32,
-                            )
-                            record_start = state.handle.tell()
-                            state.handle.write(header)
-                            state.handle.write(rec.path_bytes)
-                            state.handle.write(rec.data)
-                            data_offset = (
-                                record_start + self.HEADER_SIZE + len(rec.path_bytes)
-                            )
-                            state.index[rec.file_path] = _RecordInfo(
-                                offset=data_offset,
-                                size=len(rec.data),
-                                crc32=rec.crc32,
-                            )
+                            self._append_record_locked(state, rec)
                         if self._flush_writes or self._fsync_writes:
                             state.handle.flush()
                         if self._fsync_writes:
@@ -478,6 +550,38 @@ class RadixAppendStorage(AbstractStorage):
                 logger.warning("CRC mismatch for %s", file_path)
                 return None
         return data
+
+    def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
+        if not file_paths:
+            return []
+        results: list[Optional[bytes]] = [None] * len(file_paths)
+        grouped: dict[str, list[tuple[int, str]]] = {}
+        for idx, file_path in enumerate(file_paths):
+            data_file = self._get_data_file(file_path)
+            grouped.setdefault(data_file, []).append((idx, file_path))
+
+        for data_file, items in grouped.items():
+            state = self._get_state(data_file, create=False)
+            if state is None:
+                continue
+            self._ensure_index_loaded(state)
+            with state.lock:
+                for idx, file_path in items:
+                    info = state.index.get(file_path)
+                    if info is None or info.size <= 0:
+                        continue
+                    try:
+                        state.handle.seek(info.offset)
+                        data = state.handle.read(info.size)
+                    except Exception:
+                        continue
+                    if len(data) != info.size:
+                        continue
+                    if self._validate_crc:
+                        if (zlib.crc32(data) & 0xFFFFFFFF) != info.crc32:
+                            continue
+                    results[idx] = data
+        return results
 
     def exists(self, file_path: str) -> bool:
         data_file = self._get_data_file(file_path)
