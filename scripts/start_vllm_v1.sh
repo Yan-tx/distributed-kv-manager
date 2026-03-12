@@ -34,6 +34,14 @@ export VLLM_NO_USAGE_STATS=1
 export VLLM_LOG_LEVEL=${VLLM_LOG_LEVEL:-DEBUG}
 
 if [[ "${USE_VLLM_V1}" == "1" ]]; then
+  # For repeatable perf benchmarking: clear v1 payload + mock etcd metadata.
+  # Disable by setting KV_CLEAN_BEFORE_START=0.
+  if [[ "${KV_CLEAN_BEFORE_START:-1}" == "1" ]]; then
+    rm -rf /kvcache_v1/*
+    rm -f /tmp/mock_etcd.sqlite
+    echo "[start_vllm_v1] cleaned /kvcache_v1/* and /tmp/mock_etcd.sqlite"
+  fi
+
   export PORT=${PORT:-8100}
   python -u -m vllm.entrypoints.openai.api_server \
     --model /tmp/ckpt/Qwen3-0.6B \
