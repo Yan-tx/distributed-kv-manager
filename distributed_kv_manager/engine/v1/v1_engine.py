@@ -138,6 +138,28 @@ class _BufferedWrite:
     num_tokens: int
 
 
+@dataclass
+class _LayerWriteTask:
+    rel_path: str
+    folder_abs: str
+    data: bytes
+    num_tokens: int
+    layer_name: str
+    token_ids: torch.Tensor
+    mm_hashes: list[str]
+
+
+@dataclass
+class _LayerWritePlan:
+    rel_path: str
+    folder_abs: str
+    num_tokens: int
+    layer_name: str
+    kv_layer: torch.Tensor
+    attn_metadata: Any
+    req: _ReqMeta
+
+
 # ---------------- Engine (connector) implementation ----------------
 
 
@@ -157,6 +179,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_matches: dict[str, _RadixMatch] = {}
         self._pending_meta: dict[str, _PendingMeta] = {}
         self._pending_meta_lock = threading.Lock()
+        self._pending_write_plans: dict[str, _LayerWritePlan] = {}
+        self._pending_write_lock = threading.Lock()
+        self._pending_write_flush_scheduled = False
+        self._write_reserved_tokens: dict[str, int] = {}
+        self._write_committed_tokens: dict[str, int] = {}
+        self._request_store_emitted_tokens: dict[str, int] = {}
         self._requests: dict[str, Any] = {}
         self._request_block_ids: dict[str, list[int]] = {}
 
@@ -186,6 +214,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_store_intermediate = True
         self._radix_store_every_n = 1
         self._radix_chunked_storage = False
+        self._radix_request_batch_io = True
         self._radix_profile = False
         self._radix_profile_every = 1
         self._radix_profile_count = 0
@@ -193,6 +222,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_max_bytes = 0
         self._radix_serialize_format = "safetensors"
         self._radix_offset_meta = False
+        self._v1_meta_batch_probe = False
         try:
             from types import SimpleNamespace
 
@@ -308,6 +338,22 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     radix_append_storage,
                 )
             )
+            self._radix_request_batch_io = bool(
+                self._get_kv_transfer_value("radix_request_batch_io", True)
+            )
+            self._v1_meta_batch_probe = bool(
+                int(
+                    os.getenv(
+                        "DKV_V1_METADATA_BATCH_PROBE",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "v1_metadata_batch_probe",
+                            True,
+                        )
+                        else "0",
+                    )
+                )
+            )
             try:
                 self._radix_profile = bool(
                     int(os.getenv("DKV_RADIX_PROFILE", "0"))
@@ -405,11 +451,49 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_bytes: dict[str, int] = {}
         self._radix_buffered_total_bytes = 0
         self._layer_split_front = self._get_optional_int_config("layer_split_front")
+        self._stage_remote_to_local = bool(
+            self._get_kv_transfer_value("layer_stage_remote_to_local", True)
+        )
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
+        self._async_stage_workers = self._get_int_config(
+            "v1_async_stage_workers", max(1, self._async_load_workers)
+        )
         self._async_save_workers = self._get_int_config("v1_async_save_workers", 2)
+        self._defer_save_commit = bool(
+            self._get_kv_transfer_value("v1_defer_save_commit", True)
+        )
+        self._save_coalesce_ms = max(
+            0, self._get_int_config("v1_save_coalesce_ms", 2)
+        )
+        self._load_warmup_layers = max(
+            0, self._get_int_config("v1_load_warmup_layers", 0)
+        )
+        self._wait_trace = str(os.getenv("DKV_WAIT_TRACE", "0")).lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._pipeline_trace = str(os.getenv("DKV_PIPELINE_TRACE", "0")).lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._probe_trace = str(os.getenv("DKV_PROBE_TRACE", "0")).lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
         self._load_executor = (
             ThreadPoolExecutor(max_workers=self._async_load_workers)
             if self._async_load_workers > 0
+            else None
+        )
+        self._stage_executor = (
+            ThreadPoolExecutor(max_workers=self._async_stage_workers)
+            if self._async_stage_workers > 0
             else None
         )
         self._save_executor = (
@@ -418,11 +502,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s save_workers=%s layer_split_front=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
             self._async_load_workers,
+            self._async_stage_workers,
             self._async_save_workers,
             self._layer_split_front,
+            self._stage_remote_to_local,
+            self._load_warmup_layers,
+            self._defer_save_commit,
+            self._save_coalesce_ms,
         )
+        logger.info("[v1_engine] metadata_batch_probe=%s", self._v1_meta_batch_probe)
 
     # ---------------- Worker-side ----------------
 
@@ -439,6 +529,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata = getattr(forward_context, "attn_metadata", None)
 
         layers = getattr(forward_context, "no_compile_layers", {})
+        warmup_layer_names = self._select_warmup_layers(
+            list(layers.keys()), self._load_warmup_layers
+        )
         for req in metadata.requests:
             if req.is_store:
                 continue
@@ -446,6 +539,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 "[v1_engine] inject %d tokens into paged KV",
                 int(req.slot_mapping.numel()),
             )
+            layer_jobs: list[tuple[str, torch.Tensor, Any, Optional[Any]]] = []
             for layer_name, layer in layers.items():
                 kv_cache_attr = getattr(layer, "kv_cache", None)
                 if kv_cache_attr is None:
@@ -458,6 +552,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     layer_attn_metadata = attn_metadata.get(
                         layer_name, attn_metadata
                     )
+                stage_future = None
+                if self._stage_remote_to_local and not self._should_sync_layer(layer_name):
+                    if self._stage_executor is None:
+                        self._stage_remote_layer_to_local(layer_name, req)
+                    else:
+                        stage_future = self._stage_executor.submit(
+                            self._stage_remote_layer_to_local,
+                            layer_name,
+                            req,
+                        )
+                layer_jobs.append(
+                    (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
+                )
+
+            for layer_name, kv_cache_layer, layer_attn_metadata, stage_future in layer_jobs:
                 if self._load_executor is None or self._should_sync_layer(
                     layer_name
                 ):
@@ -466,6 +575,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         kv_cache_layer,
                         req,
                         layer_attn_metadata,
+                        stage_future=stage_future,
                     )
                     continue
                 future = self._load_executor.submit(
@@ -474,15 +584,31 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     kv_cache_layer,
                     req,
                     layer_attn_metadata,
+                    stage_future,
                 )
                 with self._futures_lock:
                     self._layer_load_futures.setdefault(layer_name, []).append(
                         future
                     )
 
+        if self._load_executor is not None and warmup_layer_names:
+            if self._wait_trace:
+                logger.info(
+                    "[wait_trace] warmup_begin layers=%s",
+                    ",".join(warmup_layer_names),
+                )
+            for layer_name in warmup_layer_names:
+                self.wait_for_layer_load(layer_name)
+            if self._wait_trace:
+                logger.info(
+                    "[wait_trace] warmup_end count=%d",
+                    len(warmup_layer_names),
+                )
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         if self._load_executor is None:
             return
+        wait_start = time.perf_counter()
         with self._futures_lock:
             futures = self._layer_load_futures.pop(layer_name, [])
         for f in futures:
@@ -494,6 +620,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     layer_name,
                     exc,
                 )
+        if self._wait_trace:
+            wait_ms = (time.perf_counter() - wait_start) * 1000.0
+            logger.info(
+                "[wait_trace] layer=%s futures=%d wait_ms=%.3f",
+                layer_name,
+                len(futures),
+                wait_ms,
+            )
         return
 
     def save_kv_layer(
@@ -503,6 +637,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata: Any,
         **kwargs,
     ) -> None:
+        if self._probe_trace:
+            try:
+                sys.stderr.write(
+                    f"[probe] save_kv_layer layer={layer_name} attn_none={attn_metadata is None}\n"
+                )
+            except Exception:
+                pass
         metadata: _V1Metadata = self._get_connector_metadata()  # type: ignore
         if metadata is None or not isinstance(metadata, _V1Metadata):
             return
@@ -510,19 +651,43 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # - 构造 layer_name 对应的 payload bytes（或 GPU -> host copy）后交给后台线程/IO 队列
         # - 记录 layer -> future，等待 wait_for_save 或 get_finished 清理
         # - 当前实现按 layer_split_front 同步前层/异步后层。
-
-        for req in metadata.requests:
-            if not req.is_store:
-                continue
-            if self._save_executor is None or self._should_sync_layer(
-                layer_name
-            ):
-                self._save_one_layer(
+        store_reqs = [req for req in metadata.requests if req.is_store]
+        if not store_reqs:
+            return
+        if self._radix_request_batch_io:
+            if self._defer_save_commit:
+                self._save_layer_batched(
                     layer_name,
                     kv_layer,
                     attn_metadata,
-                    req,
+                    store_reqs,
                 )
+                return
+            if self._save_executor is None or self._should_sync_layer(layer_name):
+                self._save_layer_batched(
+                    layer_name,
+                    kv_layer,
+                    attn_metadata,
+                    store_reqs,
+                )
+                return
+            future = self._save_executor.submit(
+                self._save_layer_batched,
+                layer_name,
+                kv_layer,
+                attn_metadata,
+                store_reqs,
+            )
+            with self._futures_lock:
+                self._save_futures.append(future)
+            return
+
+        for req in store_reqs:
+            if self._defer_save_commit:
+                self._save_one_layer(layer_name, kv_layer, attn_metadata, req)
+                continue
+            if self._save_executor is None or self._should_sync_layer(layer_name):
+                self._save_one_layer(layer_name, kv_layer, attn_metadata, req)
                 continue
             future = self._save_executor.submit(
                 self._save_one_layer,
@@ -536,6 +701,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
     def wait_for_save(self):
         if self._save_executor is None:
+            self._flush_pending_write_tasks()
             self._finalize_pending_meta()
             return
         with self._futures_lock:
@@ -549,6 +715,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     "[v1_engine] wait_for_save failed: err=%s",
                     exc,
                 )
+        self._flush_pending_write_tasks()
         self._finalize_pending_meta()
         return
 
@@ -566,6 +733,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
         # 只根据 etcd/v1 元数据判断 External Cache 是否命中
+        if self._probe_trace:
+            try:
+                sys.stderr.write(
+                    f"[probe] get_num_new_matched_tokens req={self._get_req_id(request)} "
+                    f"num_computed={int(num_computed_tokens)}\n"
+                )
+            except Exception:
+                pass
         try:
             token_ids = self._get_prompt_token_ids(request)
             mm_hashes = self._get_mm_hashes(request)
@@ -779,6 +954,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
             match = self._radix_matches.pop(req_id, None)
             if match is None:
+                if (
+                    self._v1_meta_batch_probe
+                    and available_tokens <= 0
+                    and req_id not in self._requests_need_load
+                ):
+                    continue
                 match = self._radix_match_prefix(raw_tokens, mm_hashes)
 
             aligned_ranges = (
@@ -841,6 +1022,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
             ranges_by_hash = {h: (idx, start, end) for idx, start, end, h in aligned_ranges}
             for end_idx, hash_hex in store_prefixes:
+                if not self._should_emit_store_prefix(req_id, end_idx):
+                    continue
                 if available_tokens and end_idx > available_tokens:
                     continue
                 folder_abs = os.path.join(self._storage_path, hash_hex)
@@ -863,6 +1046,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         folder_abs=folder_abs,
                         radix_chunk_ranges=[(start, end, hash_hex)],
                     )
+                    self._mark_store_prefix_emitted(req_id, end_idx)
                 else:
                     meta.add_request(
                         req_id=req_id,
@@ -873,6 +1057,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         mm_hashes=mm_hashes,
                         folder_abs=folder_abs,
                     )
+                    self._mark_store_prefix_emitted(req_id, end_idx)
 
         # 已缓存请求（可选）
         cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
@@ -928,12 +1113,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     mm_hashes=mm_hashes,
                 )
 
-            # For chunked prefill, continue scheduling radix store as blocks accumulate.
-            if (
-                self._radix_enable
-                and self._radix_chunked_storage
-                and req_id not in processed_req_ids
-            ):
+            # Continue scheduling radix STORE as blocks accumulate for cached reqs.
+            # This is required for non-chunked radix too, otherwise first scheduler
+            # step may have too few allocated blocks and STORE never gets scheduled.
+            if self._radix_enable and req_id not in processed_req_ids:
                 req_obj = self._requests.get(req_id)
                 if req_obj is None:
                     continue
@@ -961,34 +1144,53 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if total_tokens > 0:
                     total_tokens = _align_to_block_size(total_tokens, self._block_size)
                     available_tokens = min(available_tokens, total_tokens)
+                if self._v1_meta_batch_probe and available_tokens <= 0:
+                    continue
                 match = self._radix_match_prefix(raw_tokens_full, mm_hashes_full)
                 store_prefixes = self._radix_select_store_prefixes(match)
                 if not store_prefixes:
                     continue
                 aligned_ranges = self._radix_build_aligned_ranges(match)
-                ranges_by_hash = {h: (idx, start, end) for idx, start, end, h in aligned_ranges}
+                ranges_by_hash = {
+                    h: (idx, start, end) for idx, start, end, h in aligned_ranges
+                }
                 for end_idx, hash_hex in store_prefixes:
+                    if not self._should_emit_store_prefix(req_id, end_idx):
+                        continue
                     if available_tokens and end_idx > available_tokens:
                         continue
                     folder_abs = os.path.join(self._storage_path, hash_hex)
-                    ranged = ranges_by_hash.get(hash_hex)
-                    if ranged is None:
-                        continue
-                    _, start, end = ranged
-                    if available_tokens and end > available_tokens:
-                        continue
-                    if end <= start:
-                        continue
-                    meta.add_request(
-                        req_id=req_id,
-                        token_ids=raw_tokens_full[:end_idx],
-                        block_ids=block_ids_full,
-                        block_size=self._block_size,
-                        is_store=True,
-                        mm_hashes=mm_hashes_full,
-                        folder_abs=folder_abs,
-                        radix_chunk_ranges=[(start, end, hash_hex)],
-                    )
+                    if self._radix_chunked_storage:
+                        ranged = ranges_by_hash.get(hash_hex)
+                        if ranged is None:
+                            continue
+                        _, start, end = ranged
+                        if available_tokens and end > available_tokens:
+                            continue
+                        if end <= start:
+                            continue
+                        meta.add_request(
+                            req_id=req_id,
+                            token_ids=raw_tokens_full[:end_idx],
+                            block_ids=block_ids_full,
+                            block_size=self._block_size,
+                            is_store=True,
+                            mm_hashes=mm_hashes_full,
+                            folder_abs=folder_abs,
+                            radix_chunk_ranges=[(start, end, hash_hex)],
+                        )
+                        self._mark_store_prefix_emitted(req_id, end_idx)
+                    else:
+                        meta.add_request(
+                            req_id=req_id,
+                            token_ids=raw_tokens_full[:end_idx],
+                            block_ids=block_ids_full,
+                            block_size=self._block_size,
+                            is_store=True,
+                            mm_hashes=mm_hashes_full,
+                            folder_abs=folder_abs,
+                        )
+                        self._mark_store_prefix_emitted(req_id, end_idx)
 
         self._requests_need_load.clear()
         return meta
@@ -1282,12 +1484,23 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 chunk_ends,
                 chunk_hashes,
             )
-        for i, (end_idx, h) in enumerate(zip(chunk_ends, chunk_hashes)):
-            folder_abs = os.path.join(self._storage_path, h)
+        exists_list: Optional[list[bool]] = None
+        if self._v1_meta_batch_probe and len(chunk_hashes) > 1:
             try:
-                exists = self._v1_meta.hash_exists(folder_abs)
+                exists_list = self._v1_meta.hash_exists_batch(
+                    [os.path.join(self._storage_path, h) for h in chunk_hashes]
+                )
             except Exception:
-                exists = False
+                exists_list = None
+        for i, (end_idx, h) in enumerate(zip(chunk_ends, chunk_hashes)):
+            if exists_list is not None and i < len(exists_list):
+                exists = bool(exists_list[i])
+            else:
+                folder_abs = os.path.join(self._storage_path, h)
+                try:
+                    exists = self._v1_meta.hash_exists(folder_abs)
+                except Exception:
+                    exists = False
             if not exists:
                 break
             matched_tokens = end_idx
@@ -1321,6 +1534,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 continue
             out.append((end_idx, h))
         return out
+
+    def _should_emit_store_prefix(self, req_id: str, end_idx: int) -> bool:
+        prev = self._request_store_emitted_tokens.get(req_id, 0)
+        return int(end_idx) > int(prev)
+
+    def _mark_store_prefix_emitted(self, req_id: str, end_idx: int) -> None:
+        prev = self._request_store_emitted_tokens.get(req_id, 0)
+        if int(end_idx) > int(prev):
+            self._request_store_emitted_tokens[req_id] = int(end_idx)
 
     @staticmethod
     def _normalize_block_ids(raw: Any) -> list[int]:
@@ -1879,7 +2101,103 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     break
             if kv_cache is None:
                 return None
-        if kv_cache is not None and expected_tokens is not None:
+        return self._finalize_loaded_kv(
+            kv_cache,
+            kv_cache_layer,
+            expected_tokens=expected_tokens,
+        )
+
+    def _build_stage_rel_paths(self, layer_name: str, req: _ReqMeta) -> list[str]:
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and not req.is_store
+            and req.radix_chunk_ranges
+        ):
+            paths: list[str] = []
+            for start, end, hash_hex in req.radix_chunk_ranges:
+                if end <= start:
+                    continue
+                paths.append(os.path.join(hash_hex, f"{layer_name}.safetensors"))
+            # Keep order and drop duplicates.
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for p in paths:
+                if p in seen:
+                    continue
+                seen.add(p)
+                deduped.append(p)
+            return deduped
+        folder_abs = (
+            req.folder_abs
+            or self._generate_foldername_debug(
+                req.token_ids, req.mm_hashes, create_folder=False
+            )
+        )
+        folder_rel = os.path.basename(folder_abs)
+        return [os.path.join(folder_rel, f"{layer_name}.safetensors")]
+
+    def _trace_pipeline(
+        self, event: str, layer_name: str, req: _ReqMeta, extra: str = ""
+    ) -> None:
+        if not getattr(self, "_pipeline_trace", False):
+            return
+        try:
+            now_ms = time.perf_counter() * 1000.0
+            tid = threading.get_ident()
+            logger.info(
+                "[pipeline] t=%.3fms tid=%s req=%s layer=%s event=%s %s",
+                now_ms,
+                tid,
+                req.req_id,
+                layer_name,
+                event,
+                extra,
+            )
+            try:
+                sys.stderr.write(
+                    f"[pipeline] t={now_ms:.3f}ms tid={tid} req={req.req_id} "
+                    f"layer={layer_name} event={event} {extra}\n"
+                )
+            except Exception:
+                pass
+        except Exception:
+            return
+
+    def _stage_remote_layer_to_local(self, layer_name: str, req: _ReqMeta) -> None:
+        if req.is_store or self._v1_storage is None:
+            return
+        self._trace_pipeline("stage_begin", layer_name, req)
+        rel_paths = self._build_stage_rel_paths(layer_name, req)
+        if not rel_paths:
+            self._trace_pipeline("stage_skip_empty", layer_name, req)
+            return
+        batch_fn = getattr(self._v1_storage, "stage_remote_to_local_batch", None)
+        if callable(batch_fn):
+            try:
+                _ = batch_fn(rel_paths)
+                self._trace_pipeline(
+                    "stage_end_batch", layer_name, req, f"paths={len(rel_paths)}"
+                )
+                return
+            except Exception:
+                pass
+        single_fn = getattr(self._v1_storage, "stage_remote_to_local", None)
+        if callable(single_fn):
+            for rel in rel_paths:
+                try:
+                    _ = single_fn(rel)
+                except Exception:
+                    continue
+        self._trace_pipeline("stage_end_single", layer_name, req, f"paths={len(rel_paths)}")
+
+    def _finalize_loaded_kv(
+        self,
+        kv_cache: torch.Tensor,
+        kv_cache_layer: torch.Tensor,
+        expected_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        if expected_tokens is not None:
             try:
                 expected = int(expected_tokens)
             except Exception:
@@ -1911,7 +2229,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         kv_cache_layer: torch.Tensor,
         req: _ReqMeta,
         attn_metadata: Any,
+        stage_future: Optional[Any] = None,
     ) -> None:
+        self._trace_pipeline("load_begin", layer_name, req)
+        if stage_future is not None:
+            self._trace_pipeline("load_wait_stage_begin", layer_name, req)
+            try:
+                stage_future.result()
+            except Exception:
+                # Best-effort staging: load path can still fallback to remote.
+                pass
+            self._trace_pipeline("load_wait_stage_end", layer_name, req)
         if (
             self._radix_chunked_storage
             and self._radix_enable
@@ -1919,17 +2247,46 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             and req.radix_chunk_ranges
         ):
             chunks: list[tuple[int, int, torch.Tensor]] = []
-            for start, end, hash_hex in req.radix_chunk_ranges:
-                if end <= start:
-                    continue
-                folder_abs = os.path.join(self._storage_path, hash_hex)
-                kv_chunk = self._load_layer_kv(
-                    layer_name,
-                    kv_cache_layer,
-                    req,
-                    folder_abs_override=folder_abs,
-                    expected_tokens=end - start,
-                )
+            valid_ranges = [
+                (start, end, hash_hex)
+                for start, end, hash_hex in req.radix_chunk_ranges
+                if end > start
+            ]
+            loaded_by_range: dict[tuple[int, int, str], torch.Tensor] = {}
+            if self._radix_request_batch_io and self._v1_storage is not None:
+                rel_paths = [
+                    os.path.join(hash_hex, f"{layer_name}.safetensors")
+                    for _, _, hash_hex in valid_ranges
+                ]
+                try:
+                    raw_list = self._v1_storage.download_batch(rel_paths)
+                except Exception:
+                    raw_list = None
+                if raw_list is not None and len(raw_list) == len(valid_ranges):
+                    for (start, end, hash_hex), raw in zip(valid_ranges, raw_list):
+                        if raw is None:
+                            continue
+                        try:
+                            kv_raw = safetensors.torch.load(raw)["kv_cache"]
+                        except Exception:
+                            continue
+                        loaded_by_range[(start, end, hash_hex)] = self._finalize_loaded_kv(
+                            kv_raw,
+                            kv_cache_layer,
+                            expected_tokens=end - start,
+                        )
+
+            for start, end, hash_hex in valid_ranges:
+                kv_chunk = loaded_by_range.get((start, end, hash_hex))
+                if kv_chunk is None:
+                    folder_abs = os.path.join(self._storage_path, hash_hex)
+                    kv_chunk = self._load_layer_kv(
+                        layer_name,
+                        kv_cache_layer,
+                        req,
+                        folder_abs_override=folder_abs,
+                        expected_tokens=end - start,
+                    )
                 if kv_chunk is None:
                     return
                 chunks.append((start, end, kv_chunk))
@@ -1940,10 +2297,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     req.slot_mapping[start:end],
                     attn_metadata,
                 )
+            self._trace_pipeline("load_end_chunked", layer_name, req)
             return
 
         kv_cache = self._load_layer_kv(layer_name, kv_cache_layer, req)
         if kv_cache is None:
+            self._trace_pipeline("load_end_miss", layer_name, req)
             return
         _inject_kv_into_layer(
             kv_cache_layer,
@@ -1951,6 +2310,304 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req.slot_mapping,
             attn_metadata,
         )
+        self._trace_pipeline("load_end", layer_name, req)
+
+    def _save_layer_batched(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        reqs: list[_ReqMeta],
+    ) -> None:
+        plans = self._collect_layer_write_plans(
+            layer_name,
+            kv_layer,
+            attn_metadata,
+            reqs,
+        )
+        if not plans:
+            return
+        if self._defer_save_commit:
+            self._enqueue_write_tasks(plans)
+            return
+        tasks = self._build_layer_write_tasks_from_plans(plans)
+        if tasks:
+            self._commit_layer_write_tasks(tasks)
+
+    def _collect_layer_write_plans(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        reqs: list[_ReqMeta],
+    ) -> list[_LayerWritePlan]:
+        plans: list[_LayerWritePlan] = []
+        for req in reqs:
+            plan = self._build_layer_write_plan(
+                layer_name,
+                kv_layer,
+                attn_metadata,
+                req,
+            )
+            if plan is not None:
+                plans.append(plan)
+        return plans
+
+    def _enqueue_write_tasks(self, tasks: list[_LayerWritePlan]) -> None:
+        if not tasks:
+            return
+        should_schedule = False
+        with self._pending_write_lock:
+            for task in tasks:
+                prev = self._pending_write_plans.get(task.rel_path)
+                if prev is None or task.num_tokens >= prev.num_tokens:
+                    self._pending_write_plans[task.rel_path] = task
+            if (
+                self._save_executor is not None
+                and not self._pending_write_flush_scheduled
+                and self._pending_write_plans
+            ):
+                self._pending_write_flush_scheduled = True
+                should_schedule = True
+        if should_schedule:
+            try:
+                future = self._save_executor.submit(
+                    self._flush_pending_write_tasks, True
+                )
+            except Exception:
+                with self._pending_write_lock:
+                    self._pending_write_flush_scheduled = False
+                raise
+            with self._futures_lock:
+                self._save_futures.append(future)
+
+    def _flush_pending_write_tasks(self, coalesce: bool = False) -> None:
+        while True:
+            if coalesce and self._save_coalesce_ms > 0:
+                time.sleep(self._save_coalesce_ms / 1000.0)
+            with self._pending_write_lock:
+                if not self._pending_write_plans:
+                    self._pending_write_flush_scheduled = False
+                    return
+                plans = list(self._pending_write_plans.values())
+                self._pending_write_plans.clear()
+            merged = self._build_layer_write_tasks_from_plans(plans)
+            if merged:
+                self._commit_layer_write_tasks(merged)
+
+    def _reserve_write_progress(self, rel_path: str, num_tokens: int) -> bool:
+        with self._pending_write_lock:
+            committed = self._write_committed_tokens.get(rel_path, 0)
+            reserved = self._write_reserved_tokens.get(rel_path, 0)
+            if num_tokens <= max(committed, reserved):
+                return True
+            self._write_reserved_tokens[rel_path] = num_tokens
+            return False
+
+    def _release_write_progress(self, rel_path: str, num_tokens: int) -> None:
+        with self._pending_write_lock:
+            reserved = self._write_reserved_tokens.get(rel_path)
+            committed = self._write_committed_tokens.get(rel_path, 0)
+            if reserved is None:
+                return
+            if reserved == num_tokens and committed < num_tokens:
+                self._write_reserved_tokens.pop(rel_path, None)
+
+    def _mark_write_progress_committed(self, rel_path: str, num_tokens: int) -> None:
+        with self._pending_write_lock:
+            prev = self._write_committed_tokens.get(rel_path, 0)
+            if num_tokens > prev:
+                self._write_committed_tokens[rel_path] = num_tokens
+            reserved = self._write_reserved_tokens.get(rel_path, 0)
+            if reserved <= num_tokens:
+                self._write_reserved_tokens.pop(rel_path, None)
+
+    def _build_layer_write_plan(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        req: _ReqMeta,
+    ) -> Optional[_LayerWritePlan]:
+        folder_abs = req.folder_abs or self._generate_foldername_debug(
+            req.token_ids, req.mm_hashes, create_folder=False
+        )
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and req.is_store
+            and req.radix_chunk_ranges
+        ):
+            start, end, hash_hex = req.radix_chunk_ranges[0]
+            if end <= start:
+                return None
+            folder_abs = os.path.join(self._storage_path, hash_hex)
+
+        folder_rel = os.path.basename(folder_abs)
+        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        try:
+            num_tokens = int(req.slot_mapping.numel())
+        except Exception:
+            num_tokens = 0
+        if self._reserve_write_progress(rel_path, num_tokens):
+            return None
+        return _LayerWritePlan(
+            rel_path=rel_path,
+            folder_abs=folder_abs,
+            num_tokens=num_tokens,
+            layer_name=layer_name,
+            kv_layer=kv_layer,
+            attn_metadata=attn_metadata,
+            req=req,
+        )
+
+    def _build_layer_write_task(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        req: _ReqMeta,
+    ) -> Optional[_LayerWriteTask]:
+        plan = self._build_layer_write_plan(
+            layer_name,
+            kv_layer,
+            attn_metadata,
+            req,
+        )
+        if plan is None:
+            return None
+        return self._build_layer_write_task_from_plan(plan)
+
+    def _build_layer_write_task_from_plan(
+        self, plan: _LayerWritePlan
+    ) -> Optional[_LayerWriteTask]:
+        req = plan.req
+        chunk_slot_mapping = req.slot_mapping
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and req.is_store
+            and req.radix_chunk_ranges
+        ):
+            start, end, _hash_hex = req.radix_chunk_ranges[0]
+            if end <= start:
+                self._release_write_progress(plan.rel_path, plan.num_tokens)
+                return None
+            chunk_slot_mapping = req.slot_mapping[start:end]
+        kv_cache = _extract_kv_from_layer(
+            plan.kv_layer,
+            chunk_slot_mapping,
+            plan.attn_metadata,
+        )
+        try:
+            data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
+        except Exception:
+            self._release_write_progress(plan.rel_path, plan.num_tokens)
+            return None
+        return _LayerWriteTask(
+            rel_path=plan.rel_path,
+            folder_abs=plan.folder_abs,
+            data=data,
+            num_tokens=plan.num_tokens,
+            layer_name=plan.layer_name,
+            token_ids=req.token_ids,
+            mm_hashes=req.mm_hashes,
+        )
+
+    def _build_layer_write_tasks_from_plans(
+        self, plans: list[_LayerWritePlan]
+    ) -> list[_LayerWriteTask]:
+        tasks: list[_LayerWriteTask] = []
+        for plan in plans:
+            task = self._build_layer_write_task_from_plan(plan)
+            if task is not None:
+                tasks.append(task)
+        return tasks
+
+    def _select_warmup_layers(
+        self, layer_names: list[str], warmup_n: int
+    ) -> list[str]:
+        if warmup_n <= 0 or not layer_names:
+            return []
+
+        def _sort_key(name: str) -> tuple[int, int, str]:
+            idx = self._extract_layer_index(name)
+            if idx is None:
+                return (1, 1 << 30, name)
+            return (0, idx, name)
+
+        ordered = sorted(layer_names, key=_sort_key)
+        return ordered[: min(len(ordered), int(warmup_n))]
+
+    def _commit_layer_write_tasks(self, tasks: list[_LayerWriteTask]) -> None:
+        if not tasks:
+            return
+        if self._v1_storage is None:
+            for task in tasks:
+                filename = self._generate_filename_debug(
+                    task.layer_name,
+                    task.token_ids,
+                    task.mm_hashes,
+                    folder_abs=task.folder_abs,
+                )
+                try:
+                    with open(filename, "wb") as f:
+                        f.write(task.data)
+                except Exception:
+                    pass
+                file_size = 0
+                try:
+                    file_size = int(os.path.getsize(filename))
+                except Exception:
+                    file_size = 0
+                self._update_pending_meta(
+                    task.folder_abs,
+                    task.num_tokens,
+                    file_size,
+                    True,
+                )
+                self._mark_write_progress_committed(task.rel_path, task.num_tokens)
+            return
+
+        upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
+        results: Optional[list[bool]] = None
+        if callable(upload_batch_fn):
+            try:
+                results = upload_batch_fn([(t.rel_path, t.data) for t in tasks])
+            except Exception:
+                results = None
+        if results is None or len(results) != len(tasks):
+            results = []
+            for task in tasks:
+                try:
+                    ok = self._v1_storage.upload(task.rel_path, task.data)
+                except Exception:
+                    ok = False
+                results.append(ok)
+
+        for task, ok in zip(tasks, results):
+            self._update_pending_meta(
+                task.folder_abs,
+                task.num_tokens,
+                len(task.data),
+                ok,
+            )
+            if ok:
+                self._mark_write_progress_committed(task.rel_path, task.num_tokens)
+                continue
+            self._release_write_progress(task.rel_path, task.num_tokens)
+            filename = self._generate_filename_debug(
+                task.layer_name,
+                task.token_ids,
+                task.mm_hashes,
+                folder_abs=task.folder_abs,
+            )
+            try:
+                with open(filename, "wb") as f:
+                    f.write(task.data)
+                self._mark_write_progress_committed(task.rel_path, task.num_tokens)
+            except Exception:
+                pass
 
     def _save_one_layer(
         self,
@@ -1959,6 +2616,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata: Any,
         req: _ReqMeta,
     ) -> None:
+        if self._radix_request_batch_io:
+            task = self._build_layer_write_task(
+                layer_name,
+                kv_layer,
+                attn_metadata,
+                req,
+            )
+            if task is not None:
+                self._commit_layer_write_tasks([task])
+            return
+
         prof_start = time.perf_counter() if self._radix_profile else 0.0
         prof_extract_start = prof_start
         chunk_slot_mapping = req.slot_mapping

@@ -10,14 +10,7 @@ from distributed_kv_manager.metadata.etcd import KVMetadata, KVMetadataManager
 
 
 class V1MetadataClient:
-    """v1 外部 KV 的元数据访问封装。
-
-    只依赖 KVMetadataManager，不使用本地三层缓存，避免与外部清理脚本状态不一致。
-
-    提供：
-    - hash_exists: 判断某个 hash 目录是否存在有效 KV 记录；
-    - mark_hash_stored: 在完成一次 STORE 后写入聚合元数据。
-    """
+    """v1 外部 KV 的元数据访问封装。"""
 
     def __init__(self, manager: KVMetadataManager, default_expire: int = 0) -> None:
         self._manager = manager
@@ -45,26 +38,20 @@ class V1MetadataClient:
         layer_id: Optional[int] = None,
         session_id: Optional[bytes] = None,
     ) -> Optional[KVMetadata]:
-        """直接从 etcd 获取一条元数据（不经过本地缓存）。"""
         _ = layer_id, session_id
         return self._manager.get_metadata(key)
 
     def put_metadata(self, meta: KVMetadata) -> None:
-        """写入元数据到 etcd。"""
         self._manager.put_metadata(meta.file_path, meta, replicate=True)
 
     def update_access_time(self, key: str) -> None:
-        """更新某条记录的 last_access 并同步写回 etcd。"""
         meta = self._manager.get_metadata(key)
         if meta is None:
             return
         meta.last_access = int(time.time())
         self._manager.put_metadata(key, meta, replicate=True)
 
-    # ---- v1 专用 helper：按 hash 目录维护存在性 / 聚合记录 ----
-
     def hash_exists(self, folder_abs: str) -> bool:
-        """判断某个 hash 目录是否存在有效 KV（status==1 且未过期）。"""
         cached = self._get_cached_hash_exists(folder_abs)
         if cached is not None:
             if cached:
@@ -77,10 +64,43 @@ class V1MetadataClient:
             and getattr(meta, "status", 0) == 1
             and not meta.is_expired()
         )
-        self._set_cached_hash_exists(folder_abs, exists)
+        self._set_cached_hash_exists(folder_abs, bool(exists))
         if exists:
             self._maybe_schedule_access_update(folder_abs)
-        return exists
+        return bool(exists)
+
+    def hash_exists_batch(self, folder_abs_list: list[str]) -> list[bool]:
+        if not folder_abs_list:
+            return []
+
+        results = [False] * len(folder_abs_list)
+        missing: list[tuple[int, str]] = []
+        positives_to_touch: list[str] = []
+
+        for idx, folder_abs in enumerate(folder_abs_list):
+            cached = self._get_cached_hash_exists(folder_abs)
+            if cached is None:
+                missing.append((idx, folder_abs))
+                continue
+            results[idx] = bool(cached)
+            if cached:
+                positives_to_touch.append(folder_abs)
+
+        for idx, folder_abs in missing:
+            meta = self.get_metadata(key=folder_abs)
+            exists = (
+                meta is not None
+                and getattr(meta, "status", 0) == 1
+                and not meta.is_expired()
+            )
+            results[idx] = bool(exists)
+            self._set_cached_hash_exists(folder_abs, bool(exists))
+            if exists:
+                positives_to_touch.append(folder_abs)
+
+        for folder_abs in positives_to_touch:
+            self._maybe_schedule_access_update(folder_abs)
+        return results
 
     def mark_hash_stored(
         self,
@@ -88,11 +108,10 @@ class V1MetadataClient:
         num_tokens: int,
         file_size: int,
     ) -> None:
-        """为某个 hash 目录写入一条聚合元数据记录。"""
         now = int(time.time())
         expire = int(self._default_expire or 0)
-        session_id = b"v1_external_kv__"  # 16B 占位
-        layer_id = 0  # v1 聚合 entry 统一用 0 作为占位
+        session_id = b"v1_external_kv__"
+        layer_id = 0
         token_idx = str(int(num_tokens))
         meta = KVMetadata(
             session_id=session_id,
@@ -113,14 +132,11 @@ class V1MetadataClient:
         self.put_metadata(meta)
         self._set_cached_hash_exists(folder_abs, True)
 
-    # ---- 通用扫描接口：目前主要用于调试 ----
-
     def scan_by_session_layer(
         self,
         session_id: Optional[bytes],
         layer_id: Optional[int],
     ) -> List[KVMetadata]:
-        """按 session_id + layer_id 扫描已提交的元数据（可能为空）。"""
         out: List[KVMetadata] = []
         try:
             full_keys = self._manager.scan_all_metadata_keys()
@@ -149,7 +165,6 @@ class V1MetadataClient:
         return out
 
     def stop(self) -> None:
-        """关闭后台资源。"""
         try:
             self._access_update_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -212,4 +227,3 @@ class V1MetadataClient:
         finally:
             with self._lock:
                 self._pending_access_updates.discard(folder_abs)
-
