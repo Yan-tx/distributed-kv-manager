@@ -147,6 +147,7 @@ Supported storage configuration fields under `kv_transfer_config`:
 - `storage_type` (str)
   - `"local"`: use `LocalStorage(local_dir)` (filesystem backend).
   - `"crail"`: use `CrailStorage(crail_dir)` (distributed storage).
+  - `"idfs"` / `"idfsfs"` / `"as13000"`: use `IdfsStorage(idfs_dir)` via `libidfsfs`.
   - `"composite"`: use `CompositeStorage(local_backend, remote_backend, ...)` to split layers between local and remote.
   - `"v1_layered"`: v1-only layered layout; remote backend persists all layers, local backend caches only the first `layer_split_front` layers (per-layer safetensors). Use `layer_split_front = -1` to cache all layers locally.
 
@@ -159,6 +160,24 @@ Supported storage configuration fields under `kv_transfer_config`:
 - `crail_dir` (str)
   - Root directory for Crail storage; used when `storage_type="crail"` or as composite's remote default.
 
+- `idfs_dir` (str)
+  - Root directory for libidfsfs storage; defaults to `storage_dir` when `storage_type="idfs"`.
+
+- `idfs_config_path` / `idfs_conf_path` (str, optional)
+  - Path passed to `idfs_conf_read_file`. If omitted, the backend lets libidfsfs use its default config lookup.
+
+- `idfs_mount_root` (str, optional, default `"/"`)
+  - Mount root passed to `idfs_mount`.
+
+- `idfs_library_path` (str, optional)
+  - Absolute path to `libidfsfs.so`. Also supports `IDFSFS_LIBRARY_PATH`.
+
+- `idfs_client_id` (str, optional)
+  - Client identifier passed to `idfs_create`.
+
+- `idfs_options` (object, optional)
+  - Key/value config overrides applied through `idfs_conf_set`.
+
 - `remote_dir` (str, optional)
   - Root directory for remote storage in composite mode; falls back to `crail_dir` if omitted.
 
@@ -167,6 +186,7 @@ Supported storage configuration fields under `kv_transfer_config`:
     - `"noop"` / `"none"`: placeholder backend (no real persistence).
     - `"local"`: remote side is also `LocalStorage(remote_dir)`.
     - `"crail"`: remote side is `CrailStorage(remote_dir)`.
+    - `"idfs"` / `"idfsfs"` / `"as13000"`: remote side is `IdfsStorage(remote_dir)`.
     - Any dotted path (e.g. `"my_pkg.my_mod.MyBackend"`): dynamically imported class.
 
 - `remote_backend_class` (str, optional)

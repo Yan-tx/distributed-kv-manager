@@ -159,6 +159,7 @@ engine = init_engine()
 存储类型：
 - `local`：本地存储
 - `crail`：Crail 分布式存储
+- `idfs` / `idfsfs` / `as13000`：通过 `libidfsfs` 访问 IDFS/AS13000 存储
 - `composite`：分层存储，本地 + 远端
 - `v1_layered`：v1 专用的按层分级缓存模式，远端保存所有层，本地只缓存前 `layer_split_front` 层（基于 per-layer safetensors 文件）
 分层拆分（`composite`）：
@@ -174,9 +175,17 @@ engine = init_engine()
 
 远端后端抽象（在 `composite` 中）：
 - `remote_dir`：远端基路径（优先）；缺省回退 `crail_dir`
-- `remote_backend_type`：`crail` | `local` | `noop`/`none`/`placeholder` | 自定义类路径
+- `remote_backend_type`：`crail` | `local` | `idfs`/`idfsfs`/`as13000` | `noop`/`none`/`placeholder` | 自定义类路径
 - `remote_backend_class`：完全限定类路径（优先级高于 `remote_backend_type`）
 占位远端（noop）场景下若未指定 `layer_split_front`，工厂会强制全部层落本地避免读取空后段。
+
+IDFS 专用配置：
+- `idfs_dir`：IDFS 中的 KV 根目录；`storage_type="idfs"` 时默认回退到 `storage_dir`
+- `idfs_config_path` / `idfs_conf_path`：传给 `idfs_conf_read_file` 的配置文件路径
+- `idfs_mount_root`：传给 `idfs_mount` 的挂载根，默认 `/`
+- `idfs_library_path`：`libidfsfs.so` 的显式路径；也可通过环境变量 `IDFSFS_LIBRARY_PATH` 提供
+- `idfs_client_id`：传给 `idfs_create` 的客户端标识
+- `idfs_options`：通过 `idfs_conf_set` 追加的配置项字典
 
 示例：
 
