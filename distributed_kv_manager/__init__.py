@@ -19,6 +19,7 @@ from .metadata import (
 from .storage import (
     AbstractStorage,
     CrailStorage,
+    IdfsStorage,
     LocalStorage,
     CachingStorage,
     StorageFactory
@@ -49,6 +50,7 @@ __all__ = [
     # 存储相关
     'AbstractStorage',
     'CrailStorage',
+    'IdfsStorage',
     'LocalStorage',
     'CachingStorage',
     'StorageFactory',

@@ -4,6 +4,7 @@ import importlib
 
 from .base import AbstractStorage
 from .crail_storage import CrailStorage
+from .idfs_storage import IdfsStorage
 from .local_storage import LocalStorage
 from .caching_storage import CachingStorage
 from .composite_storage import CompositeStorage
@@ -84,6 +85,16 @@ class StorageFactory:
             cache_dir,
         )
 
+        def _create_idfs_storage(root_dir: str) -> IdfsStorage:
+            return IdfsStorage(
+                str(root_dir),
+                config_path=_get("idfs_config_path", _get("idfs_conf_path", None)),
+                mount_root=str(_get("idfs_mount_root", "/")),
+                client_id=_get("idfs_client_id", None),
+                options=_get("idfs_options", None),
+                library_path=_get("idfs_library_path", None),
+            )
+
         # ---------- 创建基础存储后端 ----------
         base_storage: Optional[AbstractStorage] = None
         layout = _get("directory_layout", "flat")
@@ -95,6 +106,12 @@ class StorageFactory:
         if stype == "crail":
             crail_dir = _get("crail_dir", "/crail/kvcache")
             base_storage = CrailStorage(str(crail_dir))
+            if mapper_enabled:
+                base_storage = MappedStorage(base_storage, mapper)
+
+        elif stype in ("idfs", "idfsfs", "as13000"):
+            idfs_dir = _get("idfs_dir", _get("storage_dir", "/kvcache"))
+            base_storage = _create_idfs_storage(str(idfs_dir))
             if mapper_enabled:
                 base_storage = MappedStorage(base_storage, mapper)
 
@@ -135,6 +152,8 @@ class StorageFactory:
                     remote_backend = _NoopRemoteStorage()
                 elif typ == "local":
                     remote_backend = LocalStorage(str(remote_dir))
+                elif typ in ("idfs", "idfsfs", "as13000"):
+                    remote_backend = _create_idfs_storage(str(remote_dir))
                 elif typ == "crail" or (typ is None and getattr(kvt, "crail_dir", None) is not None):
                     remote_backend = CrailStorage(str(remote_dir))
                 elif typ and "." in typ:
@@ -191,6 +210,8 @@ class StorageFactory:
                     remote_backend = _NoopRemoteStorage()
                 elif typ == "local":
                     remote_backend = LocalStorage(str(remote_dir))
+                elif typ in ("idfs", "idfsfs", "as13000"):
+                    remote_backend = _create_idfs_storage(str(remote_dir))
                 elif typ == "crail" or (typ is None and getattr(kvt, "crail_dir", None) is not None):
                     remote_backend = CrailStorage(str(remote_dir))
                 elif typ and "." in typ:
