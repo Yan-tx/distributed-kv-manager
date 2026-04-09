@@ -158,7 +158,9 @@ Most settings live under `kv_transfer_config`.
 - `use_v1`: enables v1-specific behavior and hash-group DRAM cache
 - `dkv_storage_path`: v1 external KV root
 - `layer_split_front`: number of front layers to keep in local tier
+- `layer_pipeline_back_m`: limits async stage/load/save pipelining to the last M layers; when unset, the existing behavior remains and all non-front layers may run asynchronously
 - `layer_stage_remote_to_local`: read-through stage from remote to local
+- `remote_write_metrics_log`: logs file size and elapsed time for each remote persist; you can also force it on with `DKV_REMOTE_WRITE_METRICS=1`
 - `v1_prefetch_top_k`: initial prefetch count based on metadata access order
 
 ### Radix Fields

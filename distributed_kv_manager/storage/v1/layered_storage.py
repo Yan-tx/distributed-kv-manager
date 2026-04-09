@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Optional, Tuple
 
 import torch
@@ -30,6 +32,7 @@ class V1LayeredStorage(AbstractStorage):
         remote_tier: AbstractStorage,
         layer_split_front: Optional[int] = None,
         stage_remote_to_local: bool = False,
+        remote_write_metrics_log: bool = False,
     ) -> None:
         self._local = local_tier
         self._remote = remote_tier
@@ -38,6 +41,9 @@ class V1LayeredStorage(AbstractStorage):
         # This keeps "front layers local + full remote" while allowing
         # remote KV to be progressively populated into local tier.
         self._stage_remote_to_local = bool(stage_remote_to_local)
+        self._remote_write_metrics_log = self._resolve_remote_write_metrics_log(
+            remote_write_metrics_log
+        )
 
     # -------- helpers --------
 
@@ -82,21 +88,60 @@ class V1LayeredStorage(AbstractStorage):
         # vLLM 层号目前是 0-based，这里约定 [0, front_n) 层在本地缓存。
         return layer_idx < front_n
 
+    @staticmethod
+    def _resolve_remote_write_metrics_log(config_value: bool) -> bool:
+        raw = os.getenv("DKV_REMOTE_WRITE_METRICS", "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return bool(config_value)
+
+    def _log_remote_write(
+        self,
+        file_path: str,
+        size_bytes: int,
+        elapsed_ms: float,
+        ok: bool,
+        use_local: bool,
+    ) -> None:
+        if not self._remote_write_metrics_log:
+            return
+        logger.info(
+            "[v1.remote_write] path=%s bytes=%d remote_ms=%.3f remote_ok=%s use_local=%s remote_backend=%s",
+            file_path,
+            int(size_bytes),
+            float(elapsed_ms),
+            bool(ok),
+            bool(use_local),
+            type(self._remote).__name__,
+        )
+
     # -------- AbstractStorage 接口 --------
 
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         """远端始终写入；需要缓存的层额外写本地。"""
+        use_local = self._should_use_local(file_path)
         # 远端始终写入
+        remote_start = time.perf_counter()
         remote_ok = self._remote.upload(file_path, data)
+        remote_elapsed_ms = (time.perf_counter() - remote_start) * 1000.0
+        self._log_remote_write(
+            file_path=file_path,
+            size_bytes=len(data),
+            elapsed_ms=remote_elapsed_ms,
+            ok=remote_ok,
+            use_local=use_local,
+        )
 
         local_ok = True
-        if self._should_use_local(file_path):
+        if use_local:
             local_ok = self._local.upload(file_path, data)
 
         logger.debug(
             "V1LayeredStorage.upload path=%s use_local=%s remote_ok=%s local_ok=%s",
             file_path,
-            self._should_use_local(file_path),
+            use_local,
             remote_ok,
             local_ok,
         )

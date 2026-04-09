@@ -451,6 +451,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_bytes: dict[str, int] = {}
         self._radix_buffered_total_bytes = 0
         self._layer_split_front = self._get_optional_int_config("layer_split_front")
+        self._layer_pipeline_back_m = self._get_optional_int_config(
+            "layer_pipeline_back_m"
+        )
+        if self._layer_pipeline_back_m is None:
+            self._layer_pipeline_back_m = self._get_optional_int_config(
+                "layer_split_back"
+            )
+        self._observed_num_layers: Optional[int] = None
         self._stage_remote_to_local = bool(
             self._get_kv_transfer_value("layer_stage_remote_to_local", True)
         )
@@ -502,11 +510,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
             self._async_load_workers,
             self._async_stage_workers,
             self._async_save_workers,
             self._layer_split_front,
+            self._layer_pipeline_back_m,
             self._stage_remote_to_local,
             self._load_warmup_layers,
             self._defer_save_commit,
@@ -529,6 +538,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata = getattr(forward_context, "attn_metadata", None)
 
         layers = getattr(forward_context, "no_compile_layers", {})
+        self._update_observed_num_layers(list(layers.keys()))
         warmup_layer_names = self._select_warmup_layers(
             list(layers.keys()), self._load_warmup_layers
         )
@@ -1458,16 +1468,55 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         except Exception:
             return None
 
+    def _update_observed_num_layers(self, layer_names: list[str]) -> None:
+        max_idx: Optional[int] = None
+        for layer_name in layer_names:
+            layer_idx = self._extract_layer_index(layer_name)
+            if layer_idx is None:
+                continue
+            if max_idx is None or layer_idx > max_idx:
+                max_idx = layer_idx
+        if max_idx is None:
+            return
+        observed = max_idx + 1
+        prev = getattr(self, "_observed_num_layers", None)
+        if prev is None or observed > prev:
+            self._observed_num_layers = observed
+
     def _should_sync_layer(self, layer_name: str) -> bool:
         front_n = self._layer_split_front
-        if front_n is None:
-            return False
-        if front_n < 0:
+        back_m = getattr(self, "_layer_pipeline_back_m", None)
+
+        if front_n is not None and front_n < 0:
             return True
+
         layer_idx = self._extract_layer_index(layer_name)
         if layer_idx is None:
             return False
-        return layer_idx < front_n
+
+        if front_n is not None and layer_idx < front_n:
+            return True
+
+        if back_m is None:
+            return False
+
+        try:
+            back_m = int(back_m)
+        except Exception:
+            return False
+
+        if back_m <= 0:
+            return True
+
+        total_layers = getattr(self, "_observed_num_layers", None)
+        if total_layers is None or total_layers <= 0:
+            return False
+
+        tail_start = max(0, int(total_layers) - back_m)
+        sync_cutoff = tail_start
+        if front_n is not None and front_n > sync_cutoff:
+            sync_cutoff = int(front_n)
+        return layer_idx < sync_cutoff
 
     def _radix_match_prefix(
         self, token_ids: list[int], mm_hashes: list[str]

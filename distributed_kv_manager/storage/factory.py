@@ -187,6 +187,9 @@ class StorageFactory:
             stage_remote_to_local = bool(
                 _get("layer_stage_remote_to_local", True)
             )
+            remote_write_metrics_log = bool(
+                _get("remote_write_metrics_log", False)
+            )
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
             append_layout = _get("radix_append_layout", "per_layer")
@@ -262,6 +265,7 @@ class StorageFactory:
                 remote_backend,
                 layer_split_front=front_n,
                 stage_remote_to_local=stage_remote_to_local,
+                remote_write_metrics_log=remote_write_metrics_log,
             )
 
         else:

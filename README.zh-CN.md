@@ -158,7 +158,9 @@ python scripts/clear_kv_store.py --yes
 - `use_v1`：启用 v1 专属行为和 hash 目录级 DRAM 缓存
 - `dkv_storage_path`：v1 外部 KV 根目录
 - `layer_split_front`：本地层缓存前 N 层
+- `layer_pipeline_back_m`：仅让最后 M 层走异步 stage/load/save 流水线；未配置时保持“非前层全部可异步”的现有行为
 - `layer_stage_remote_to_local`：远端读取后是否回灌本地
+- `remote_write_metrics_log`：是否输出每次远端落盘的文件大小与耗时日志；也可用环境变量 `DKV_REMOTE_WRITE_METRICS=1` 强制开启
 - `v1_prefetch_top_k`：按元数据访问顺序的初始预取数量
 
 ### Radix 相关
