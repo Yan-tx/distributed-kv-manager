@@ -160,6 +160,8 @@ Most settings live under `kv_transfer_config`.
 - `layer_split_front`: number of front layers to keep in local tier
 - `layer_pipeline_back_m`: limits async stage/load/save pipelining to the last M layers; when unset, the existing behavior remains and all non-front layers may run asynchronously
 - `layer_stage_remote_to_local`: read-through stage from remote to local
+- `sparse_block_summary_enable`: emits a per-layer `*.summary.safetensors` sidecar with block-level K summaries during save; intended as the first building block for sparse anchor retrieval
+- `sparse_block_summary_dim`: compressed feature width for each block summary vector; defaults to `256`
 - `remote_write_metrics_log`: logs file size and elapsed time for each remote persist; you can also force it on with `DKV_REMOTE_WRITE_METRICS=1`
 - `v1_prefetch_top_k`: initial prefetch count based on metadata access order
 

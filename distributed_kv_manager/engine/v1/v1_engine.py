@@ -143,6 +143,8 @@ class _LayerWriteTask:
     rel_path: str
     folder_abs: str
     data: bytes
+    summary_rel_path: Optional[str]
+    summary_data: Optional[bytes]
     num_tokens: int
     layer_name: str
     token_ids: torch.Tensor
@@ -462,6 +464,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._stage_remote_to_local = bool(
             self._get_kv_transfer_value("layer_stage_remote_to_local", True)
         )
+        self._sparse_block_summary_enable = bool(
+            self._get_kv_transfer_value("sparse_block_summary_enable", False)
+        )
+        self._sparse_block_summary_dim = max(
+            1,
+            self._get_int_config("sparse_block_summary_dim", 256),
+        )
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
         self._async_stage_workers = self._get_int_config(
             "v1_async_stage_workers", max(1, self._async_load_workers)
@@ -510,13 +519,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s sparse_block_summary_enable=%s sparse_block_summary_dim=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
             self._async_load_workers,
             self._async_stage_workers,
             self._async_save_workers,
             self._layer_split_front,
             self._layer_pipeline_back_m,
             self._stage_remote_to_local,
+            self._sparse_block_summary_enable,
+            self._sparse_block_summary_dim,
             self._load_warmup_layers,
             self._defer_save_commit,
             self._save_coalesce_ms,
@@ -2549,14 +2560,33 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             plan.attn_metadata,
         )
         try:
-            data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
+            kv_cache_cpu = kv_cache.detach().cpu()
+            data = safetensors.torch.save({"kv_cache": kv_cache_cpu})
         except Exception:
             self._release_write_progress(plan.rel_path, plan.num_tokens)
             return None
+        summary_rel_path = None
+        summary_data = None
+        if getattr(self, "_sparse_block_summary_enable", False):
+            try:
+                summary_data = _build_sparse_block_summary_payload(
+                    kv_cache_cpu,
+                    block_size=max(1, int(getattr(self, "_block_size", 16))),
+                    summary_dim=max(
+                        1, int(getattr(self, "_sparse_block_summary_dim", 256))
+                    ),
+                )
+                if summary_data is not None:
+                    summary_rel_path = _build_sparse_summary_rel_path(plan.rel_path)
+            except Exception:
+                summary_rel_path = None
+                summary_data = None
         return _LayerWriteTask(
             rel_path=plan.rel_path,
             folder_abs=plan.folder_abs,
             data=data,
+            summary_rel_path=summary_rel_path,
+            summary_data=summary_data,
             num_tokens=plan.num_tokens,
             layer_name=plan.layer_name,
             token_ids=req.token_ids,
@@ -2593,17 +2623,20 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return
         if self._v1_storage is None:
             for task in tasks:
-                filename = self._generate_filename_debug(
-                    task.layer_name,
-                    task.token_ids,
-                    task.mm_hashes,
-                    folder_abs=task.folder_abs,
-                )
                 try:
-                    with open(filename, "wb") as f:
-                        f.write(task.data)
+                    self._write_bytes_to_local_path(task.folder_abs, task.rel_path, task.data)
                 except Exception:
                     pass
+                if task.summary_rel_path and task.summary_data:
+                    try:
+                        self._write_bytes_to_local_path(
+                            task.folder_abs,
+                            task.summary_rel_path,
+                            task.summary_data,
+                        )
+                    except Exception:
+                        pass
+                filename = os.path.join(task.folder_abs, os.path.basename(task.rel_path))
                 file_size = 0
                 try:
                     file_size = int(os.path.getsize(filename))
@@ -2642,21 +2675,52 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok,
             )
             if ok:
+                self._try_commit_summary_sidecar(task)
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
                 continue
             self._release_write_progress(task.rel_path, task.num_tokens)
-            filename = self._generate_filename_debug(
-                task.layer_name,
-                task.token_ids,
-                task.mm_hashes,
-                folder_abs=task.folder_abs,
-            )
             try:
-                with open(filename, "wb") as f:
-                    f.write(task.data)
+                self._write_bytes_to_local_path(task.folder_abs, task.rel_path, task.data)
+                if task.summary_rel_path and task.summary_data:
+                    self._write_bytes_to_local_path(
+                        task.folder_abs,
+                        task.summary_rel_path,
+                        task.summary_data,
+                    )
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
             except Exception:
                 pass
+
+    def _try_commit_summary_sidecar(self, task: _LayerWriteTask) -> None:
+        if (
+            self._v1_storage is None
+            or not task.summary_rel_path
+            or not task.summary_data
+        ):
+            return
+        try:
+            ok = bool(self._v1_storage.upload(task.summary_rel_path, task.summary_data))
+        except Exception:
+            ok = False
+        if ok:
+            return
+        try:
+            self._write_bytes_to_local_path(
+                task.folder_abs,
+                task.summary_rel_path,
+                task.summary_data,
+            )
+        except Exception:
+            logger.warning(
+                "[v1_engine] sparse summary write failed: rel_path=%s",
+                task.summary_rel_path,
+            )
+
+    def _write_bytes_to_local_path(self, folder_abs: str, rel_path: str, data: bytes) -> None:
+        filename = os.path.join(folder_abs, os.path.basename(rel_path))
+        os.makedirs(os.path.dirname(filename), exist_ok=True)
+        with open(filename, "wb") as f:
+            f.write(data)
 
     def _save_one_layer(
         self,
@@ -3240,6 +3304,96 @@ def _extract_kv_from_layer(
         return view[:, :0, ...]
     slots = slots[:take].clamp(0, view.shape[1] - 1)
     return view[:, slots, ...]
+
+
+def _build_sparse_summary_rel_path(rel_path: str) -> str:
+    root, ext = os.path.splitext(rel_path)
+    if ext:
+        return f"{root}.summary{ext}"
+    return f"{rel_path}.summary"
+
+
+def _select_sparse_summary_source(kv_cache: torch.Tensor) -> torch.Tensor:
+    if kv_cache.dim() >= 2 and int(kv_cache.shape[0]) == 2:
+        return kv_cache[0]
+    return kv_cache
+
+
+def _compress_sparse_block_summary(
+    block_summary: torch.Tensor, summary_dim: int
+) -> torch.Tensor:
+    if block_summary.numel() == 0:
+        return block_summary.reshape(block_summary.shape[0], 0)
+    feature_dim = int(block_summary.shape[-1])
+    target_dim = min(max(1, int(summary_dim)), feature_dim)
+    if target_dim == feature_dim:
+        return block_summary
+    pooled = torch.nn.functional.adaptive_avg_pool1d(
+        block_summary.unsqueeze(1),
+        target_dim,
+    )
+    return pooled.squeeze(1)
+
+
+def _build_sparse_block_summary_tensors(
+    kv_cache: torch.Tensor,
+    block_size: int,
+    summary_dim: int,
+) -> Optional[dict[str, torch.Tensor]]:
+    if block_size <= 0:
+        return None
+    source = _select_sparse_summary_source(kv_cache)
+    if source.numel() == 0:
+        return None
+    if source.dim() == 0:
+        return None
+    token_count = int(source.shape[0])
+    if token_count <= 0:
+        return None
+    source_2d = source.reshape(token_count, -1).to(dtype=torch.float32)
+    num_blocks = (token_count + block_size - 1) // block_size
+    if num_blocks <= 0:
+        return None
+    summaries: list[torch.Tensor] = []
+    starts: list[int] = []
+    lengths: list[int] = []
+    for block_idx in range(num_blocks):
+        start = block_idx * block_size
+        end = min(token_count, start + block_size)
+        if end <= start:
+            continue
+        block = source_2d[start:end, :]
+        summaries.append(block.mean(dim=0))
+        starts.append(start)
+        lengths.append(end - start)
+    if not summaries:
+        return None
+    block_summary = torch.stack(summaries, dim=0)
+    block_summary = _compress_sparse_block_summary(block_summary, summary_dim).to(
+        dtype=torch.float16
+    )
+    return {
+        "block_summary": block_summary.contiguous(),
+        "block_starts": torch.tensor(starts, dtype=torch.int32),
+        "block_lengths": torch.tensor(lengths, dtype=torch.int32),
+        "token_count": torch.tensor([token_count], dtype=torch.int32),
+        "block_size": torch.tensor([int(block_size)], dtype=torch.int32),
+    }
+
+
+def _build_sparse_block_summary_payload(
+    kv_cache: torch.Tensor,
+    block_size: int,
+    summary_dim: int,
+) -> Optional[bytes]:
+    tensors = _build_sparse_block_summary_tensors(
+        kv_cache,
+        block_size=block_size,
+        summary_dim=summary_dim,
+    )
+    if tensors is None:
+        return None
+    return safetensors.torch.save(tensors)
 
 
 def _align_to_block_size(num_tokens: int, block_size: int) -> int:

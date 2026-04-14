@@ -160,6 +160,8 @@ python scripts/clear_kv_store.py --yes
 - `layer_split_front`：本地层缓存前 N 层
 - `layer_pipeline_back_m`：仅让最后 M 层走异步 stage/load/save 流水线；未配置时保持“非前层全部可异步”的现有行为
 - `layer_stage_remote_to_local`：远端读取后是否回灌本地
+- `sparse_block_summary_enable`：保存每层 KV 时额外写出 `*.summary.safetensors` block 级摘要 sidecar，作为后续稀疏 anchor 召回的基础元数据
+- `sparse_block_summary_dim`：每个 block 摘要向量压缩后的特征维度，默认 `256`
 - `remote_write_metrics_log`：是否输出每次远端落盘的文件大小与耗时日志；也可用环境变量 `DKV_REMOTE_WRITE_METRICS=1` 强制开启
 - `v1_prefetch_top_k`：按元数据访问顺序的初始预取数量
 
