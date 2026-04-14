@@ -162,6 +162,8 @@ python scripts/clear_kv_store.py --yes
 - `layer_stage_remote_to_local`：远端读取后是否回灌本地
 - `sparse_block_summary_enable`：保存每层 KV 时额外写出 `*.summary.safetensors` block 级摘要 sidecar，作为后续稀疏 anchor 召回的基础元数据
 - `sparse_block_summary_dim`：每个 block 摘要向量压缩后的特征维度，默认 `256`
+- `sparse_anchor_plan_enable`：加载时读取 `*.summary.safetensors` 并生成每层 sparse anchor 规划结果，当前仅用于评估/日志，不改变实际 KV 注入和远端 IO
+- `sparse_anchor_top_k` / `sparse_anchor_follow_blocks` / `sparse_anchor_recent_blocks` / `sparse_anchor_prefix_blocks`：anchor 规划阶段的启发式参数
 - `remote_write_metrics_log`：是否输出每次远端落盘的文件大小与耗时日志；也可用环境变量 `DKV_REMOTE_WRITE_METRICS=1` 强制开启
 - `v1_prefetch_top_k`：按元数据访问顺序的初始预取数量
 

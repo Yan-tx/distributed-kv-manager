@@ -162,6 +162,8 @@ Most settings live under `kv_transfer_config`.
 - `layer_stage_remote_to_local`: read-through stage from remote to local
 - `sparse_block_summary_enable`: emits a per-layer `*.summary.safetensors` sidecar with block-level K summaries during save; intended as the first building block for sparse anchor retrieval
 - `sparse_block_summary_dim`: compressed feature width for each block summary vector; defaults to `256`
+- `sparse_anchor_plan_enable`: reads `*.summary.safetensors` during load and builds per-layer sparse anchor plans for evaluation/logging; this does not yet change actual KV injection or remote IO
+- `sparse_anchor_top_k` / `sparse_anchor_follow_blocks` / `sparse_anchor_recent_blocks` / `sparse_anchor_prefix_blocks`: heuristic knobs for the anchor planner
 - `remote_write_metrics_log`: logs file size and elapsed time for each remote persist; you can also force it on with `DKV_REMOTE_WRITE_METRICS=1`
 - `v1_prefetch_top_k`: initial prefetch count based on metadata access order
 

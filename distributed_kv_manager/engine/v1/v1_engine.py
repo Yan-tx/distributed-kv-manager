@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 import safetensors
 import torch
+import torch.nn.functional as F
 
 from .base import (
     KVConnectorBase_V1,
@@ -162,6 +163,16 @@ class _LayerWritePlan:
     req: _ReqMeta
 
 
+@dataclass
+class _SparseAnchorPlan:
+    rel_path: str
+    summary_rel_path: str
+    selected_blocks: list[int]
+    token_ranges: list[tuple[int, int]]
+    total_blocks: int
+    covered_tokens: int
+
+
 # ---------------- Engine (connector) implementation ----------------
 
 
@@ -188,6 +199,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
         self._requests: dict[str, Any] = {}
+        self._sparse_anchor_plans: dict[tuple[str, str], list[_SparseAnchorPlan]] = {}
+        self._sparse_anchor_lock = threading.Lock()
         self._request_block_ids: dict[str, list[int]] = {}
 
         self._storage_path = self._resolve_dkv_path(vllm_config) or "/tmp/kvcache/v1"
@@ -471,6 +484,27 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             1,
             self._get_int_config("sparse_block_summary_dim", 256),
         )
+        self._sparse_anchor_plan_enable = bool(
+            self._get_kv_transfer_value("sparse_anchor_plan_enable", False)
+        )
+        self._sparse_anchor_top_k = max(0, self._get_int_config("sparse_anchor_top_k", 4))
+        self._sparse_anchor_follow_blocks = max(
+            0, self._get_int_config("sparse_anchor_follow_blocks", 1)
+        )
+        self._sparse_anchor_recent_blocks = max(
+            0, self._get_int_config("sparse_anchor_recent_blocks", 1)
+        )
+        self._sparse_anchor_prefix_blocks = max(
+            0, self._get_int_config("sparse_anchor_prefix_blocks", 1)
+        )
+        self._sparse_anchor_trace = str(
+            os.getenv(
+                "DKV_SPARSE_ANCHOR_TRACE",
+                "1"
+                if self._get_kv_transfer_value("sparse_anchor_trace", False)
+                else "0",
+            )
+        ).lower() in ("1", "true", "yes", "on")
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
         self._async_stage_workers = self._get_int_config(
             "v1_async_stage_workers", max(1, self._async_load_workers)
@@ -519,7 +553,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s sparse_block_summary_enable=%s sparse_block_summary_dim=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s sparse_block_summary_enable=%s sparse_block_summary_dim=%s sparse_anchor_plan_enable=%s sparse_anchor_top_k=%s sparse_anchor_follow_blocks=%s sparse_anchor_recent_blocks=%s sparse_anchor_prefix_blocks=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
             self._async_load_workers,
             self._async_stage_workers,
             self._async_save_workers,
@@ -528,6 +562,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._stage_remote_to_local,
             self._sparse_block_summary_enable,
             self._sparse_block_summary_dim,
+            self._sparse_anchor_plan_enable,
+            self._sparse_anchor_top_k,
+            self._sparse_anchor_follow_blocks,
+            self._sparse_anchor_recent_blocks,
+            self._sparse_anchor_prefix_blocks,
             self._load_warmup_layers,
             self._defer_save_commit,
             self._save_coalesce_ms,
@@ -2167,7 +2206,174 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             expected_tokens=expected_tokens,
         )
 
+    def _load_sparse_summary_tensors(
+        self,
+        summary_rel_path: str,
+        req: _ReqMeta,
+        folder_abs_override: Optional[str] = None,
+    ) -> Optional[dict[str, torch.Tensor]]:
+        raw = None
+        folder_abs = (
+            folder_abs_override
+            or req.folder_abs
+            or self._generate_foldername_debug(
+                req.token_ids, req.mm_hashes, create_folder=False
+            )
+        )
+        if self._v1_storage is not None:
+            try:
+                raw = self._v1_storage.download(summary_rel_path)
+            except Exception:
+                raw = None
+        if raw is None:
+            filename = os.path.join(folder_abs, os.path.basename(summary_rel_path))
+            try:
+                with open(filename, "rb") as f:
+                    raw = f.read()
+            except Exception:
+                raw = None
+        if raw is None:
+            return None
+        try:
+            return safetensors.torch.load(raw)
+        except Exception:
+            return None
+
+    def _cache_sparse_anchor_plans(
+        self, req_id: str, layer_name: str, plans: list[_SparseAnchorPlan]
+    ) -> None:
+        with self._sparse_anchor_lock:
+            if plans:
+                self._sparse_anchor_plans[(req_id, layer_name)] = list(plans)
+            else:
+                self._sparse_anchor_plans.pop((req_id, layer_name), None)
+
+    def _trace_sparse_anchor_plan(
+        self, layer_name: str, req: _ReqMeta, plans: list[_SparseAnchorPlan]
+    ) -> None:
+        if not self._sparse_anchor_trace:
+            return
+        for plan in plans:
+            msg = (
+                "[sparse_anchor] req=%s layer=%s rel_path=%s summary=%s total_blocks=%d "
+                "selected_blocks=%s token_ranges=%s covered_tokens=%d"
+            )
+            logger.info(
+                msg,
+                req.req_id,
+                layer_name,
+                plan.rel_path,
+                plan.summary_rel_path,
+                plan.total_blocks,
+                plan.selected_blocks,
+                plan.token_ranges,
+                plan.covered_tokens,
+            )
+            try:
+                sys.stderr.write(
+                    (
+                        "[sparse_anchor] req=%s layer=%s rel_path=%s summary=%s total_blocks=%d "
+                        "selected_blocks=%s token_ranges=%s covered_tokens=%d\n"
+                    )
+                    % (
+                        req.req_id,
+                        layer_name,
+                        plan.rel_path,
+                        plan.summary_rel_path,
+                        plan.total_blocks,
+                        plan.selected_blocks,
+                        plan.token_ranges,
+                        plan.covered_tokens,
+                    )
+                )
+            except Exception:
+                pass
+
+    def _build_sparse_anchor_plans(
+        self, layer_name: str, req: _ReqMeta
+    ) -> list[_SparseAnchorPlan]:
+        if not self._sparse_anchor_plan_enable or req.is_store:
+            return []
+        plans: list[_SparseAnchorPlan] = []
+        if (
+            self._radix_chunked_storage
+            and self._radix_enable
+            and req.radix_chunk_ranges
+        ):
+            valid_ranges = [
+                (start, end, hash_hex)
+                for start, end, hash_hex in req.radix_chunk_ranges
+                if end > start
+            ]
+            for start, end, hash_hex in valid_ranges:
+                rel_path = os.path.join(hash_hex, f"{layer_name}.safetensors")
+                summary_rel_path = _build_sparse_summary_rel_path(rel_path)
+                tensors = self._load_sparse_summary_tensors(
+                    summary_rel_path,
+                    req,
+                    folder_abs_override=os.path.join(self._storage_path, hash_hex),
+                )
+                selected = _build_sparse_anchor_selection_from_summary_tensors(
+                    tensors,
+                    top_k=self._sparse_anchor_top_k,
+                    follow_blocks=self._sparse_anchor_follow_blocks,
+                    recent_blocks=self._sparse_anchor_recent_blocks,
+                    prefix_blocks=self._sparse_anchor_prefix_blocks,
+                    max_tokens=end - start,
+                )
+                if selected is None:
+                    continue
+                token_ranges = [
+                    (start + local_start, start + local_end)
+                    for local_start, local_end in selected["token_ranges"]
+                    if local_end > local_start
+                ]
+                covered_tokens = sum(r_end - r_start for r_start, r_end in token_ranges)
+                plans.append(
+                    _SparseAnchorPlan(
+                        rel_path=rel_path,
+                        summary_rel_path=summary_rel_path,
+                        selected_blocks=list(selected["selected_blocks"]),
+                        token_ranges=token_ranges,
+                        total_blocks=int(selected["total_blocks"]),
+                        covered_tokens=int(covered_tokens),
+                    )
+                )
+            return plans
+        folder_abs = (
+            req.folder_abs
+            or self._generate_foldername_debug(
+                req.token_ids, req.mm_hashes, create_folder=False
+            )
+        )
+        folder_rel = os.path.basename(folder_abs)
+        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        summary_rel_path = _build_sparse_summary_rel_path(rel_path)
+        tensors = self._load_sparse_summary_tensors(summary_rel_path, req)
+        selected = _build_sparse_anchor_selection_from_summary_tensors(
+            tensors,
+            top_k=self._sparse_anchor_top_k,
+            follow_blocks=self._sparse_anchor_follow_blocks,
+            recent_blocks=self._sparse_anchor_recent_blocks,
+            prefix_blocks=self._sparse_anchor_prefix_blocks,
+        )
+        if selected is None:
+            return []
+        token_ranges = list(selected["token_ranges"])
+        covered_tokens = sum(r_end - r_start for r_start, r_end in token_ranges)
+        return [
+            _SparseAnchorPlan(
+                rel_path=rel_path,
+                summary_rel_path=summary_rel_path,
+                selected_blocks=list(selected["selected_blocks"]),
+                token_ranges=token_ranges,
+                total_blocks=int(selected["total_blocks"]),
+                covered_tokens=int(covered_tokens),
+            )
+        ]
+
     def _build_stage_rel_paths(self, layer_name: str, req: _ReqMeta) -> list[str]:
+        include_summary = bool(getattr(self, "_sparse_anchor_plan_enable", False))
         if (
             self._radix_chunked_storage
             and self._radix_enable
@@ -2179,6 +2385,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if end <= start:
                     continue
                 paths.append(os.path.join(hash_hex, f"{layer_name}.safetensors"))
+                if include_summary:
+                    paths.append(
+                        _build_sparse_summary_rel_path(
+                            os.path.join(hash_hex, f"{layer_name}.safetensors")
+                        )
+                    )
             # Keep order and drop duplicates.
             seen: set[str] = set()
             deduped: list[str] = []
@@ -2195,7 +2407,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
         )
         folder_rel = os.path.basename(folder_abs)
-        return [os.path.join(folder_rel, f"{layer_name}.safetensors")]
+        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        if not include_summary:
+            return [rel_path]
+        return [rel_path, _build_sparse_summary_rel_path(rel_path)]
 
     def _trace_pipeline(
         self, event: str, layer_name: str, req: _ReqMeta, extra: str = ""
@@ -2300,6 +2515,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 # Best-effort staging: load path can still fallback to remote.
                 pass
             self._trace_pipeline("load_wait_stage_end", layer_name, req)
+        sparse_anchor_plans = self._build_sparse_anchor_plans(layer_name, req)
+        self._cache_sparse_anchor_plans(req.req_id, layer_name, sparse_anchor_plans)
+        self._trace_sparse_anchor_plan(layer_name, req, sparse_anchor_plans)
         if (
             self._radix_chunked_storage
             and self._radix_enable
@@ -3328,7 +3546,7 @@ def _compress_sparse_block_summary(
     target_dim = min(max(1, int(summary_dim)), feature_dim)
     if target_dim == feature_dim:
         return block_summary
-    pooled = torch.nn.functional.adaptive_avg_pool1d(
+    pooled = F.adaptive_avg_pool1d(
         block_summary.unsqueeze(1),
         target_dim,
     )
@@ -3394,6 +3612,114 @@ def _build_sparse_block_summary_payload(
     if tensors is None:
         return None
     return safetensors.torch.save(tensors)
+
+
+def _merge_sparse_token_ranges(
+    ranges: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    if not ranges:
+        return []
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if end <= start:
+            continue
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+            continue
+        prev_start, prev_end = merged[-1]
+        merged[-1] = (prev_start, max(prev_end, end))
+    return merged
+
+
+def _build_sparse_anchor_selection_from_summary_tensors(
+    tensors: Optional[dict[str, torch.Tensor]],
+    top_k: int,
+    follow_blocks: int,
+    recent_blocks: int,
+    prefix_blocks: int,
+    max_tokens: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    if not tensors:
+        return None
+    block_summary = tensors.get("block_summary")
+    block_starts = tensors.get("block_starts")
+    block_lengths = tensors.get("block_lengths")
+    if block_summary is None or block_starts is None or block_lengths is None:
+        return None
+    try:
+        total_blocks = min(
+            int(block_summary.shape[0]),
+            int(block_starts.shape[0]),
+            int(block_lengths.shape[0]),
+        )
+    except Exception:
+        return None
+    if total_blocks <= 0:
+        return None
+    starts: list[int] = []
+    lengths: list[int] = []
+    for idx in range(total_blocks):
+        try:
+            start = int(block_starts[idx].item())
+            length = int(block_lengths[idx].item())
+        except Exception:
+            return None
+        if max_tokens is not None and start >= int(max_tokens):
+            break
+        if length <= 0:
+            continue
+        if max_tokens is not None:
+            length = min(length, max(0, int(max_tokens) - start))
+        if length <= 0:
+            continue
+        starts.append(start)
+        lengths.append(length)
+    total_blocks = min(total_blocks, len(starts))
+    if total_blocks <= 0:
+        return None
+    summary_2d = block_summary[:total_blocks].reshape(total_blocks, -1).to(dtype=torch.float32)
+    recent_keep = min(max(0, int(recent_blocks)), total_blocks)
+    prefix_keep = min(max(0, int(prefix_blocks)), total_blocks)
+    if recent_keep > 0:
+        query = summary_2d[-recent_keep:, :].mean(dim=0, keepdim=True)
+    else:
+        query = summary_2d[-1:, :]
+    query = F.normalize(query, dim=1, eps=1e-6)
+    summary_norm = F.normalize(summary_2d, dim=1, eps=1e-6)
+    scores = torch.matmul(summary_norm, query.transpose(0, 1)).reshape(-1)
+    locked = set(range(prefix_keep))
+    if recent_keep > 0:
+        locked.update(range(total_blocks - recent_keep, total_blocks))
+    selected: set[int] = set(locked)
+    if top_k > 0:
+        candidates = [idx for idx in range(total_blocks) if idx not in locked]
+        ordered = sorted(
+            candidates,
+            key=lambda idx: (-float(scores[idx].item()), idx),
+        )
+        for idx in ordered[: int(top_k)]:
+            selected.add(idx)
+    base_selected = sorted(selected)
+    for idx in base_selected:
+        for offset in range(1, max(0, int(follow_blocks)) + 1):
+            next_idx = idx + offset
+            if next_idx < total_blocks:
+                selected.add(next_idx)
+    selected_blocks = sorted(selected)
+    token_ranges = _merge_sparse_token_ranges(
+        [
+            (starts[idx], starts[idx] + lengths[idx])
+            for idx in selected_blocks
+            if idx < total_blocks
+        ]
+    )
+    covered_tokens = sum(end - start for start, end in token_ranges)
+    return {
+        "selected_blocks": selected_blocks,
+        "token_ranges": token_ranges,
+        "total_blocks": total_blocks,
+        "covered_tokens": covered_tokens,
+    }
 
 
 def _align_to_block_size(num_tokens: int, block_size: int) -> int:
