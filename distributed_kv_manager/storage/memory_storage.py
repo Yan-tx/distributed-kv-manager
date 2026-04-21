@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Optional, Tuple
+
+import torch
+
+from .base import AbstractStorage
+from distributed_kv_manager.storage.v0.layout import (
+    pack_kv_local_v0,
+    unpack_kv_local_v0,
+)
+
+logger = logging.getLogger("MemoryStorage")
+
+
+class MemoryStorage(AbstractStorage):
+    """Process-local in-memory storage backend.
+
+    This backend keeps payload bytes in Python process memory and never writes
+    them to filesystem or remote storage. Data is intentionally not persistent:
+    restarting the serving process clears all entries.
+    """
+
+    def __init__(self, capacity_bytes: Optional[int] = None) -> None:
+        self._capacity_bytes = (
+            int(capacity_bytes) if capacity_bytes is not None else None
+        )
+        if self._capacity_bytes is not None and self._capacity_bytes <= 0:
+            self._capacity_bytes = None
+        self._data: dict[str, bytes] = {}
+        self._total_bytes = 0
+        self._lock = threading.RLock()
+        logger.info(
+            "Initialized MemoryStorage capacity_bytes=%s",
+            self._capacity_bytes,
+        )
+
+    def upload(self, file_path: str, data: bytes) -> bool:
+        if data is None:
+            return False
+        key = str(file_path)
+        value = bytes(data)
+        size = len(value)
+        with self._lock:
+            old = self._data.get(key)
+            old_size = len(old) if old is not None else 0
+            next_total = self._total_bytes - old_size + size
+            if (
+                self._capacity_bytes is not None
+                and next_total > self._capacity_bytes
+            ):
+                logger.warning(
+                    "MemoryStorage capacity exceeded for %s: next=%d capacity=%d",
+                    key,
+                    next_total,
+                    self._capacity_bytes,
+                )
+                return False
+            self._data[key] = value
+            self._total_bytes = next_total
+        return True
+
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
+        return [self.upload(file_path, data) for file_path, data in items]
+
+    def download(self, file_path: str) -> Optional[bytes]:
+        key = str(file_path)
+        with self._lock:
+            data = self._data.get(key)
+        if data is None:
+            return None
+        return bytes(data)
+
+    def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
+        return [self.download(file_path) for file_path in file_paths]
+
+    def exists(self, file_path: str) -> bool:
+        key = str(file_path)
+        with self._lock:
+            return key in self._data
+
+    def delete(self, file_path: str) -> bool:
+        key = str(file_path)
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is None:
+                return False
+            self._total_bytes -= len(old)
+        return True
+
+    def list_files(self, prefix: str = "") -> list[str]:
+        prefix = str(prefix or "")
+        with self._lock:
+            return sorted(k for k in self._data if k.startswith(prefix))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._data),
+                "total_bytes": self._total_bytes,
+                "capacity_bytes": int(self._capacity_bytes or 0),
+            }
+
+    def pack_kv_data(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        input_tokens: torch.Tensor,
+        roi: torch.Tensor,
+    ) -> bytes:
+        return pack_kv_local_v0(k_cache, v_cache, input_tokens, roi)
+
+    def unpack_kv_data(
+        self, data: bytes
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        return unpack_kv_local_v0(data)

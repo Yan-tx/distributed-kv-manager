@@ -6,6 +6,7 @@ from .base import AbstractStorage
 from .crail_storage import CrailStorage
 from .idfs_storage import IdfsStorage
 from .local_storage import LocalStorage
+from .memory_storage import MemoryStorage
 from .caching_storage import CachingStorage
 from .composite_storage import CompositeStorage
 from .path_mapper import HashBucketPathMapper, MappedStorage
@@ -95,6 +96,21 @@ class StorageFactory:
                 library_path=_get("idfs_library_path", None),
             )
 
+        def _memory_capacity_bytes() -> Optional[int]:
+            cap_gb = _get("memory_storage_capacity_gb", None)
+            if cap_gb is not None:
+                try:
+                    return int(float(cap_gb) * 1024 * 1024 * 1024)
+                except Exception:
+                    pass
+            cap_bytes = _get("memory_storage_capacity_bytes", None)
+            if cap_bytes is not None:
+                try:
+                    return int(cap_bytes)
+                except Exception:
+                    pass
+            return None
+
         # ---------- 创建基础存储后端 ----------
         base_storage: Optional[AbstractStorage] = None
         layout = _get("directory_layout", "flat")
@@ -121,6 +137,9 @@ class StorageFactory:
             base_storage = LocalStorage(str(local_dir))
             if mapper_enabled:
                 base_storage = MappedStorage(base_storage, mapper)
+
+        elif stype in ("memory", "mem", "dram"):
+            base_storage = MemoryStorage(capacity_bytes=_memory_capacity_bytes())
 
         elif stype == "composite":
             # 组合后端：前半部分在本地，后半部分在远端
@@ -150,6 +169,10 @@ class StorageFactory:
                 typ = None if remote_backend_type is None else str(remote_backend_type).lower()
                 if typ in ("noop", "none", "placeholder"):
                     remote_backend = _NoopRemoteStorage()
+                elif typ in ("memory", "mem", "dram"):
+                    remote_backend = MemoryStorage(
+                        capacity_bytes=_memory_capacity_bytes()
+                    )
                 elif typ == "local":
                     remote_backend = LocalStorage(str(remote_dir))
                 elif typ in ("idfs", "idfsfs", "as13000"):
@@ -211,6 +234,10 @@ class StorageFactory:
                 typ = None if remote_backend_type is None else str(remote_backend_type).lower()
                 if typ in ("noop", "none", "placeholder"):
                     remote_backend = _NoopRemoteStorage()
+                elif typ in ("memory", "mem", "dram"):
+                    remote_backend = MemoryStorage(
+                        capacity_bytes=_memory_capacity_bytes()
+                    )
                 elif typ == "local":
                     remote_backend = LocalStorage(str(remote_dir))
                 elif typ in ("idfs", "idfsfs", "as13000"):

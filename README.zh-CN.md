@@ -130,6 +130,7 @@ python scripts/clear_kv_store.py --yes
 
 - `storage_type`
   - `local`
+  - `memory` / `mem` / `dram`
   - `crail`
   - `idfs` / `idfsfs` / `as13000`
   - `composite`
@@ -137,9 +138,10 @@ python scripts/clear_kv_store.py --yes
 - `storage_dir`：逻辑存储根目录，v0 主要使用，也可作为回退值
 - `local_dir`：本地存储目录
 - `remote_dir`：分层/复合存储的远端目录
-- `remote_backend_type`：`local`、`crail`、`idfs`、`noop` 或点式类路径
+- `remote_backend_type`：`local`、`memory`、`crail`、`idfs`、`noop` 或点式类路径
 - `remote_backend_class`：完整类路径，优先级高于 `remote_backend_type`
 - `directory_layout`：`flat` 或哈希桶目录布局（`hash`、`hash2`、`hash_bucket`）
+- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`：`memory` 存储的可选硬容量限制，超过限制时 upload 返回失败
 
 ### 缓存包装
 
@@ -284,6 +286,10 @@ python scripts/clear_kv_store.py --yes
 ### `LocalStorage`
 
 本地文件系统实现，适合开发和本机调试，也是 radix append 存储的基础后端。
+
+### `MemoryStorage`
+
+进程内 DRAM 后端。它把 payload bytes 保存在 Python 进程内存中，不持久化到 SSD 或远端；服务进程退出后数据会丢失。纯内存后端使用 `storage_type = "memory"`，如果只想把分层/复合存储的远端层放到进程内 DRAM，可使用 `remote_backend_type = "memory"`。
 
 ### `CrailStorage`
 

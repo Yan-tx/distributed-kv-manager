@@ -130,6 +130,7 @@ Most settings live under `kv_transfer_config`.
 
 - `storage_type`
   - `local`
+  - `memory` / `mem` / `dram`
   - `crail`
   - `idfs` / `idfsfs` / `as13000`
   - `composite`
@@ -137,9 +138,10 @@ Most settings live under `kv_transfer_config`.
 - `storage_dir`: logical storage root, mainly used by v0 and as fallback
 - `local_dir`: local storage root
 - `remote_dir`: remote storage root for layered/composite storage
-- `remote_backend_type`: `local`, `crail`, `idfs`, `noop`, or a dotted class path
+- `remote_backend_type`: `local`, `memory`, `crail`, `idfs`, `noop`, or a dotted class path
 - `remote_backend_class`: fully qualified class path, higher priority than `remote_backend_type`
 - `directory_layout`: `flat` or hash-bucket layout (`hash`, `hash2`, `hash_bucket`)
+- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`: optional hard capacity for `memory` storage; uploads fail when the limit would be exceeded
 
 ### Cache Wrappers
 
@@ -284,6 +286,10 @@ Important: `radix_append_storage` currently wraps the v1 remote backend only whe
 ### `LocalStorage`
 
 Reference filesystem backend. Good for development, local benchmarks, and as the base for radix append storage.
+
+### `MemoryStorage`
+
+Process-local DRAM backend. It keeps payload bytes in Python process memory and does not persist to SSD or remote storage. Data is lost when the serving process exits. Use `storage_type = "memory"` for a pure in-memory backend, or `remote_backend_type = "memory"` when a layered/composite remote tier should be in-process DRAM.
 
 ### `CrailStorage`
 

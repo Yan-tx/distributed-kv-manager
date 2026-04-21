@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+from distributed_kv_manager.storage.memory_storage import MemoryStorage
 from distributed_kv_manager.storage.v1.hash_cached_storage import V1HashCachedStorage
 
 
@@ -124,7 +125,7 @@ def create_v1_storage(config) -> V1Storage:
     # 如果配置显式标记为 v1 版本，则在后端外再包一层 hash 级 DRAM 缓存。
     kvt = getattr(config, "kv_transfer_config", config)
     use_v1 = bool(getattr(kvt, "use_v1", False))
-    if use_v1:
+    if use_v1 and not isinstance(backend, MemoryStorage):
         # 容量：优先使用 mem_cache_capacity_gb，其次兼容旧的 mem_cache_capacity_bytes。
         try:
             cap_gb = getattr(kvt, "mem_cache_capacity_gb", None)
