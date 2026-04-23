@@ -145,3 +145,4 @@ responses_v1/
 tests_v0/
 .traee/
 .claude/
+.bench/

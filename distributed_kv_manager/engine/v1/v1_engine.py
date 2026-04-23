@@ -1533,6 +1533,42 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 chunk_ends,
                 chunk_hashes,
             )
+        if self._radix_chunked_storage:
+            checkpoint_indices = self._radix_checkpoint_indices(len(chunk_hashes))
+            exists_list: Optional[list[bool]] = None
+            if self._v1_meta_batch_probe and len(checkpoint_indices) > 1:
+                try:
+                    exists_list = self._v1_meta.hash_exists_batch(
+                        [
+                            os.path.join(self._storage_path, chunk_hashes[i])
+                            for i in checkpoint_indices
+                        ]
+                    )
+                except Exception:
+                    exists_list = None
+            exists_by_index: dict[int, bool] = {}
+            if exists_list is not None and len(exists_list) == len(checkpoint_indices):
+                exists_by_index = dict(zip(checkpoint_indices, exists_list))
+            for i in checkpoint_indices:
+                exists = exists_by_index.get(i)
+                if exists is None:
+                    folder_abs = os.path.join(self._storage_path, chunk_hashes[i])
+                    try:
+                        exists = bool(self._v1_meta.hash_exists(folder_abs))
+                    except Exception:
+                        exists = False
+                if not exists:
+                    break
+                matched_tokens = chunk_ends[i]
+                matched_index = i
+                matched_hash = chunk_hashes[i]
+            return _RadixMatch(
+                matched_tokens,
+                matched_index,
+                matched_hash,
+                chunk_ends,
+                chunk_hashes,
+            )
         exists_list: Optional[list[bool]] = None
         if self._v1_meta_batch_probe and len(chunk_hashes) > 1:
             try:
@@ -1563,22 +1599,29 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_hashes,
         )
 
+    def _radix_checkpoint_indices(self, chunk_count: int) -> list[int]:
+        if chunk_count <= 0:
+            return []
+        if not self._radix_store_intermediate:
+            return [chunk_count - 1]
+        out: list[int] = []
+        for i in range(chunk_count):
+            is_last = i == chunk_count - 1
+            if not is_last and self._radix_store_every_n > 1:
+                if ((i + 1) % self._radix_store_every_n) != 0:
+                    continue
+            out.append(i)
+        return out
+
     def _radix_select_store_prefixes(
         self, match: _RadixMatch
     ) -> list[tuple[int, str]]:
         if not match.chunk_ends:
             return []
-        if not self._radix_store_intermediate:
-            end_idx = match.chunk_ends[-1]
-            if self._v1_meta is not None and match.matched_index >= len(match.chunk_ends) - 1:
-                return []
-            return [(end_idx, match.chunk_hashes[-1])]
         out: list[tuple[int, str]] = []
-        for i, (end_idx, h) in enumerate(zip(match.chunk_ends, match.chunk_hashes)):
-            is_last = i == len(match.chunk_ends) - 1
-            if not is_last and (self._radix_store_every_n > 1):
-                if ((i + 1) % self._radix_store_every_n) != 0:
-                    continue
+        for i in self._radix_checkpoint_indices(len(match.chunk_ends)):
+            end_idx = match.chunk_ends[i]
+            h = match.chunk_hashes[i]
             if self._v1_meta is not None and i <= match.matched_index:
                 continue
             out.append((end_idx, h))
@@ -1644,14 +1687,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def _radix_build_aligned_ranges(
         self, match: _RadixMatch
     ) -> list[tuple[int, int, int, str]]:
-        """Build aligned slot-mapping ranges per radix chunk.
+        """Build aligned slot-mapping ranges per sparse radix checkpoint.
 
         Returns list of (chunk_index, start, end, hash_hex) where start/end
         are aligned to block_size and refer to indices in slot_mapping.
         """
         ranges: list[tuple[int, int, int, str]] = []
+        checkpoint_indices = self._radix_checkpoint_indices(len(match.chunk_ends))
         prev_aligned = 0
-        for i, (end_idx, h) in enumerate(zip(match.chunk_ends, match.chunk_hashes)):
+        for i in checkpoint_indices:
+            end_idx = match.chunk_ends[i]
+            h = match.chunk_hashes[i]
             aligned_end = _align_to_block_size(end_idx, self._block_size)
             if aligned_end <= prev_aligned:
                 continue
