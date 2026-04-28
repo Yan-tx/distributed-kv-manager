@@ -102,6 +102,24 @@ class V1HashCachedStorage(AbstractStorage):
             self._cache.put(file_path, data)
         return ok
 
+    def upload_with_info(
+        self, file_path: str, data: bytes
+    ) -> Optional[tuple[int, int]]:
+        upload_fn = getattr(self._backend, "upload_with_info", None)
+        info: Optional[tuple[int, int]] = None
+        if callable(upload_fn):
+            info = upload_fn(file_path, data)
+            ok = info is not None
+        else:
+            ok = self._backend.upload(file_path, data)
+            if ok:
+                info_fn = getattr(self._backend, "get_record_info", None)
+                if callable(info_fn):
+                    info = info_fn(file_path)
+        if ok:
+            self._cache.put(file_path, data)
+        return info
+
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
         data = self._cache.get(file_path)
         if data is not None:
@@ -113,6 +131,26 @@ class V1HashCachedStorage(AbstractStorage):
 
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
         return self._backend.exists(file_path)
+
+    def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
+        info_fn = getattr(self._backend, "get_record_info", None)
+        if not callable(info_fn):
+            return None
+        return info_fn(file_path)
+
+    def download_by_offset(
+        self, file_path: str, offset: int, size: int
+    ) -> Optional[bytes]:
+        data = self._cache.get(file_path)
+        if data is not None:
+            return data
+        download_fn = getattr(self._backend, "download_by_offset", None)
+        if not callable(download_fn):
+            return None
+        data = download_fn(file_path, offset, size)
+        if data is not None:
+            self._cache.put(file_path, data)
+        return data
 
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
         fn = getattr(self._backend, "upload_batch", None)
