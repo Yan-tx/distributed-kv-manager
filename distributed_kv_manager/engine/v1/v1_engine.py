@@ -34,6 +34,24 @@ except Exception:  # pragma: no cover
     logger = logging.getLogger(__name__)
 
 
+def _ttft_trace_enabled() -> bool:
+    return str(os.getenv("DKV_TTFT_TRACE", "0")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ttft_log(event: str, **fields: Any) -> None:
+    if not _ttft_trace_enabled():
+        return
+    parts = [f"{k}={v}" for k, v in fields.items()]
+    msg = f"[ttft_trace] event={event} {' '.join(parts)}"
+    logger.info(msg)
+    print(msg, flush=True)
+
+
 # ---------------- Data structures ----------------
 
 
@@ -145,6 +163,7 @@ class _LayerWriteTask:
     data: bytes
     num_tokens: int
     layer_name: str
+    fmt: str
     token_ids: torch.Tensor
     mm_hashes: list[str]
 
@@ -155,6 +174,7 @@ class _LayerWritePlan:
     folder_abs: str
     num_tokens: int
     layer_name: str
+    fmt: str
     kv_layer: torch.Tensor
     attn_metadata: Any
     req: _ReqMeta
@@ -182,6 +202,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._pending_write_plans: dict[str, _LayerWritePlan] = {}
         self._pending_write_lock = threading.Lock()
         self._pending_write_flush_scheduled = False
+        self._offset_meta_cache: dict[str, tuple[int, int, str]] = {}
+        self._offset_meta_cache_lock = threading.Lock()
+        try:
+            self._offset_meta_cache_max = max(
+                0, int(os.getenv("DKV_OFFSET_META_CACHE_MAX", "65536"))
+            )
+        except Exception:
+            self._offset_meta_cache_max = 65536
         self._write_reserved_tokens: dict[str, int] = {}
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
@@ -526,9 +554,19 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     # ---------------- Worker-side ----------------
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
+        trace_start = time.perf_counter()
+        load_req_count = 0
+        sync_layer_count = 0
+        async_layer_count = 0
+        stage_submit_count = 0
         metadata: _V1Metadata = self._get_connector_metadata()  # type: ignore
         if metadata is None or not isinstance(metadata, _V1Metadata):
             logger.warning("[v1_engine] start_load_kv: connector metadata is None")
+            _ttft_log(
+                "start_load_kv_skip",
+                reason="missing_metadata",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return
         # TODO: 逐层异步加载设计：
         # - 若 metadata 带有 reqs_to_load_layers，逐层调度后台 download -> GPU copy 任务，记录 layer -> future
@@ -545,6 +583,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         for req in metadata.requests:
             if req.is_store:
                 continue
+            load_req_count += 1
             logger.info(
                 "[v1_engine] inject %d tokens into paged KV",
                 int(req.slot_mapping.numel()),
@@ -562,16 +601,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     layer_attn_metadata = attn_metadata.get(
                         layer_name, attn_metadata
                     )
+                # Do not stage remote layers before load. The load path can read
+                # remote bytes directly, and layered storage backfills local tier
+                # asynchronously after a remote hit.
                 stage_future = None
-                if self._stage_remote_to_local and not self._should_sync_layer(layer_name):
-                    if self._stage_executor is None:
-                        self._stage_remote_layer_to_local(layer_name, req)
-                    else:
-                        stage_future = self._stage_executor.submit(
-                            self._stage_remote_layer_to_local,
-                            layer_name,
-                            req,
-                        )
                 layer_jobs.append(
                     (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
                 )
@@ -587,6 +620,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         layer_attn_metadata,
                         stage_future=stage_future,
                     )
+                    sync_layer_count += 1
                     continue
                 future = self._load_executor.submit(
                     self._load_and_inject,
@@ -600,6 +634,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     self._layer_load_futures.setdefault(layer_name, []).append(
                         future
                     )
+                async_layer_count += 1
 
         if self._load_executor is not None and warmup_layer_names:
             if self._wait_trace:
@@ -614,6 +649,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     "[wait_trace] warmup_end count=%d",
                     len(warmup_layer_names),
                 )
+        _ttft_log(
+            "start_load_kv",
+            load_reqs=load_req_count,
+            sync_layers=sync_layer_count,
+            async_layers=async_layer_count,
+            stage_submits=stage_submit_count,
+            warmup_layers=len(warmup_layer_names),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if self._load_executor is None:
@@ -638,6 +682,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 len(futures),
                 wait_ms,
             )
+        _ttft_log(
+            "wait_for_layer_load",
+            layer=layer_name,
+            futures=len(futures),
+            elapsed_ms=f"{(time.perf_counter() - wait_start) * 1000.0:.3f}",
+        )
         return
 
     def save_kv_layer(
@@ -742,6 +792,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         request: "Any",
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
+        trace_start = time.perf_counter()
         # 只根据 etcd/v1 元数据判断 External Cache 是否命中
         if self._probe_trace:
             try:
@@ -769,6 +820,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     create_folder=False,
                 )
                 if num_tokens_to_check <= 0:
+                    _ttft_log(
+                        "get_num_new_matched_tokens",
+                        req=req_id,
+                        mode="full",
+                        result="empty",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return 0, False
 
                 # 如果 v1 元数据不可用，视为无 External Cache：直接 miss，不做磁盘存在性检查
@@ -783,12 +841,22 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         False,
                         int(num_computed_tokens),
                     )
+                    _ttft_log(
+                        "get_num_new_matched_tokens",
+                        req=req_id,
+                        mode="full",
+                        result="miss_no_meta",
+                        aligned=num_tokens_to_check,
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return 0, False
 
+                meta_start = time.perf_counter()
                 try:
                     meta_exists = self._v1_meta.hash_exists(folder)
                 except Exception:
                     meta_exists = False
+                meta_ms = (time.perf_counter() - meta_start) * 1000.0
 
                 logger.info(
                     "[v1_engine] get_num_new_matched_tokens: req=%s len=%d aligned=%d folder=%s meta_enabled=%s meta_exists=%s num_computed=%d",
@@ -801,12 +869,33 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     int(num_computed_tokens),
                 )
                 if not meta_exists:
+                    _ttft_log(
+                        "get_num_new_matched_tokens",
+                        req=req_id,
+                        mode="full",
+                        result="miss",
+                        aligned=num_tokens_to_check,
+                        meta_ms=f"{meta_ms:.3f}",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return 0, False
 
                 logger.info("External Cache Hit!")
+                _ttft_log(
+                    "get_num_new_matched_tokens",
+                    req=req_id,
+                    mode="full",
+                    result="hit",
+                    aligned=num_tokens_to_check,
+                    meta_ms=f"{meta_ms:.3f}",
+                    delta=max(0, num_tokens_to_check - int(num_computed_tokens)),
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return max(0, num_tokens_to_check - int(num_computed_tokens)), False
 
+            match_start = time.perf_counter()
             match = self._radix_match_prefix(raw_tokens, mm_hashes)
+            match_ms = (time.perf_counter() - match_start) * 1000.0
             self._radix_matches[req_id] = match
             try:
                 matched_chunks = match.matched_index + 1 if match.matched_index >= 0 else 0
@@ -829,9 +918,35 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 int(num_computed_tokens),
             )
             if match.matched_tokens <= 0:
+                _ttft_log(
+                    "get_num_new_matched_tokens",
+                    req=req_id,
+                    mode="radix",
+                    result="miss",
+                    chunks=len(match.chunk_ends),
+                    matched=match.matched_tokens,
+                    match_ms=f"{match_ms:.3f}",
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return 0, False
+            _ttft_log(
+                "get_num_new_matched_tokens",
+                req=req_id,
+                mode="radix",
+                result="hit",
+                chunks=len(match.chunk_ends),
+                matched=match.matched_tokens,
+                match_ms=f"{match_ms:.3f}",
+                delta=max(0, match.matched_tokens - int(num_computed_tokens)),
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return max(0, match.matched_tokens - int(num_computed_tokens)), False
         except Exception:
+            _ttft_log(
+                "get_num_new_matched_tokens",
+                result="exception",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return 0, False
 
     def update_state_after_alloc(
@@ -859,6 +974,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         return
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
+        trace_start = time.perf_counter()
         meta = _V1Metadata()
         processed_req_ids: set[str] = set()
 
@@ -1203,6 +1319,20 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         self._mark_store_prefix_emitted(req_id, end_idx)
 
         self._requests_need_load.clear()
+        try:
+            load_reqs = sum(1 for req in meta.requests if not req.is_store)
+            store_reqs = sum(1 for req in meta.requests if req.is_store)
+            chunk_ranges = sum(len(req.radix_chunk_ranges or []) for req in meta.requests)
+        except Exception:
+            load_reqs = store_reqs = chunk_ranges = 0
+        _ttft_log(
+            "build_connector_meta",
+            requests=len(meta.requests),
+            load_reqs=load_reqs,
+            store_reqs=store_reqs,
+            chunk_ranges=chunk_ranges,
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return meta
 
     def request_finished(
@@ -2093,6 +2223,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         offset_info[1],
                         fmt,
                     )
+                    self._cache_offset_meta_info(
+                        rec.rel_path,
+                        (int(offset_info[0]), int(offset_info[1]), fmt),
+                    )
             entry = merged.get(rec.folder_abs)
             if entry is None:
                 merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
@@ -2135,6 +2269,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         folder_abs_override: Optional[str] = None,
         expected_tokens: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
+        trace_start = time.perf_counter()
+        meta_ms = 0.0
+        download_ms = 0.0
+        file_fallback_ms = 0.0
+        deserialize_ms = 0.0
+        finalize_ms = 0.0
+        loaded_path = ""
+        loaded_fmt = ""
+        loaded_bytes = 0
+        source = "storage"
         kv_cache = None
         folder_abs = (
             folder_abs_override
@@ -2144,41 +2288,45 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
         )
         folder_rel = os.path.basename(folder_abs)
-        rel_candidates = self._get_kv_rel_paths(folder_rel, layer_name)
+        load_candidates = self._get_kv_load_candidates(folder_rel, layer_name)
         logger.info(
             "[v1_engine] load path: layer=%s, folder_abs=%s, rel_path=%s",
             layer_name,
             folder_abs,
-            rel_candidates[0][0] if rel_candidates else "",
+            load_candidates[0][0] if load_candidates else "",
         )
         if self._v1_storage is not None:
             try:
-                for rel_path, fmt in rel_candidates:
+                for rel_path, fmt, offset_info in load_candidates:
                     raw = None
-                    if self._radix_offset_meta and self._v1_meta is not None:
-                        try:
-                            meta = self._v1_meta.get_metadata(rel_path)
-                        except Exception:
-                            meta = None
-                        info = self._decode_offset_meta(meta) if meta is not None else None
-                        if info is not None:
-                            raw = self._v1_storage.download_by_offset(
-                                rel_path, info[0], info[1]
-                            )
-                            if raw is not None:
-                                fmt = info[2]
+                    if offset_info is not None:
+                        download_start = time.perf_counter()
+                        raw = self._v1_storage.download_by_offset(
+                            rel_path, offset_info[0], offset_info[1]
+                        )
+                        download_ms += (time.perf_counter() - download_start) * 1000.0
+                        if raw is not None:
+                            fmt = offset_info[2]
                     if raw is None:
+                        download_start = time.perf_counter()
                         raw = self._v1_storage.download(rel_path)
+                        download_ms += (time.perf_counter() - download_start) * 1000.0
                     if raw is None:
                         continue
+                    loaded_path = rel_path
+                    loaded_fmt = fmt
+                    loaded_bytes = len(raw)
+                    deser_start = time.perf_counter()
                     kv_cache = self._deserialize_kv(raw, fmt)
+                    deserialize_ms += (time.perf_counter() - deser_start) * 1000.0
                     if kv_cache is not None:
                         break
             except Exception:
                 kv_cache = None
 
         if kv_cache is None:
-            for rel_path, fmt in rel_candidates:
+            source = "file_fallback"
+            for rel_path, fmt, _offset_info in load_candidates:
                 filename = self._generate_filename_debug(
                     layer_name,
                     req.token_ids,
@@ -2187,20 +2335,59 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     ext=self._get_kv_ext(fmt),
                 )
                 try:
+                    file_start = time.perf_counter()
                     with open(filename, "rb") as f:
                         raw = f.read()
+                    file_fallback_ms += (time.perf_counter() - file_start) * 1000.0
+                    loaded_path = rel_path
+                    loaded_fmt = fmt
+                    loaded_bytes = len(raw)
+                    deser_start = time.perf_counter()
                     kv_cache = self._deserialize_kv(raw, fmt)
+                    deserialize_ms += (time.perf_counter() - deser_start) * 1000.0
                 except Exception:
                     kv_cache = None
                 if kv_cache is not None:
                     break
             if kv_cache is None:
+                _ttft_log(
+                    "load_layer_kv",
+                    req=req.req_id,
+                    layer=layer_name,
+                    result="miss",
+                    candidates=len(load_candidates),
+                    meta_ms=f"{meta_ms:.3f}",
+                    download_ms=f"{download_ms:.3f}",
+                    file_ms=f"{file_fallback_ms:.3f}",
+                    deser_ms=f"{deserialize_ms:.3f}",
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return None
-        return self._finalize_loaded_kv(
+        finalize_start = time.perf_counter()
+        out = self._finalize_loaded_kv(
             kv_cache,
             kv_cache_layer,
             expected_tokens=expected_tokens,
         )
+        finalize_ms = (time.perf_counter() - finalize_start) * 1000.0
+        _ttft_log(
+            "load_layer_kv",
+            req=req.req_id,
+            layer=layer_name,
+            result="ok",
+            source=source,
+            path=loaded_path,
+            fmt=loaded_fmt,
+            bytes=loaded_bytes,
+            expected_tokens=expected_tokens or 0,
+            meta_ms=f"{meta_ms:.3f}",
+            download_ms=f"{download_ms:.3f}",
+            file_ms=f"{file_fallback_ms:.3f}",
+            deser_ms=f"{deserialize_ms:.3f}",
+            finalize_ms=f"{finalize_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        return out
 
     def _build_stage_rel_paths(self, layer_name: str, req: _ReqMeta) -> list[str]:
         if (
@@ -2213,7 +2400,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             for start, end, hash_hex in req.radix_chunk_ranges:
                 if end <= start:
                     continue
-                paths.append(os.path.join(hash_hex, f"{layer_name}.safetensors"))
+                paths.extend(self._get_kv_stage_rel_paths(hash_hex, layer_name))
             # Keep order and drop duplicates.
             seen: set[str] = set()
             deduped: list[str] = []
@@ -2230,7 +2417,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
         )
         folder_rel = os.path.basename(folder_abs)
-        return [os.path.join(folder_rel, f"{layer_name}.safetensors")]
+        return self._get_kv_stage_rel_paths(folder_rel, layer_name)
 
     def _trace_pipeline(
         self, event: str, layer_name: str, req: _ReqMeta, extra: str = ""
@@ -2260,6 +2447,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return
 
     def _stage_remote_layer_to_local(self, layer_name: str, req: _ReqMeta) -> None:
+        trace_start = time.perf_counter()
         if req.is_store or self._v1_storage is None:
             return
         self._trace_pipeline("stage_begin", layer_name, req)
@@ -2274,6 +2462,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._trace_pipeline(
                     "stage_end_batch", layer_name, req, f"paths={len(rel_paths)}"
                 )
+                _ttft_log(
+                    "stage_remote_to_local",
+                    req=req.req_id,
+                    layer=layer_name,
+                    paths=len(rel_paths),
+                    mode="batch",
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return
             except Exception:
                 pass
@@ -2285,6 +2481,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 except Exception:
                     continue
         self._trace_pipeline("stage_end_single", layer_name, req, f"paths={len(rel_paths)}")
+        _ttft_log(
+            "stage_remote_to_local",
+            req=req.req_id,
+            layer=layer_name,
+            paths=len(rel_paths),
+            mode="single",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
 
     def _finalize_loaded_kv(
         self,
@@ -2326,14 +2530,18 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata: Any,
         stage_future: Optional[Any] = None,
     ) -> None:
+        trace_start = time.perf_counter()
+        stage_wait_ms = 0.0
         self._trace_pipeline("load_begin", layer_name, req)
         if stage_future is not None:
             self._trace_pipeline("load_wait_stage_begin", layer_name, req)
+            wait_start = time.perf_counter()
             try:
                 stage_future.result()
             except Exception:
                 # Best-effort staging: load path can still fallback to remote.
                 pass
+            stage_wait_ms = (time.perf_counter() - wait_start) * 1000.0
             self._trace_pipeline("load_wait_stage_end", layer_name, req)
         if (
             self._radix_chunked_storage
@@ -2348,24 +2556,43 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if end > start
             ]
             loaded_by_range: dict[tuple[int, int, str], torch.Tensor] = {}
+            batch_meta_ms = 0.0
+            batch_download_ms = 0.0
+            batch_deser_ms = 0.0
             if self._radix_request_batch_io and self._v1_storage is not None:
-                rel_paths = [
-                    os.path.join(hash_hex, f"{layer_name}.safetensors")
-                    for _, _, hash_hex in valid_ranges
-                ]
+                download_specs: list[tuple[int, int, str, str, str]] = []
+                batch_meta_start = time.perf_counter()
+                for start, end, hash_hex in valid_ranges:
+                    for rel_path, fmt, _offset_info in self._get_kv_load_candidates(
+                        hash_hex, layer_name
+                    ):
+                        download_specs.append((start, end, hash_hex, rel_path, fmt))
+                batch_meta_ms = (time.perf_counter() - batch_meta_start) * 1000.0
+                rel_paths = [spec[3] for spec in download_specs]
                 try:
+                    batch_start = time.perf_counter()
                     raw_list = self._v1_storage.download_batch(rel_paths)
+                    batch_download_ms = (time.perf_counter() - batch_start) * 1000.0
                 except Exception:
                     raw_list = None
-                if raw_list is not None and len(raw_list) == len(valid_ranges):
-                    for (start, end, hash_hex), raw in zip(valid_ranges, raw_list):
+                if raw_list is not None and len(raw_list) == len(download_specs):
+                    for (start, end, hash_hex, _rel_path, fmt), raw in zip(
+                        download_specs, raw_list
+                    ):
                         if raw is None:
                             continue
+                        key = (start, end, hash_hex)
+                        if key in loaded_by_range:
+                            continue
                         try:
-                            kv_raw = safetensors.torch.load(raw)["kv_cache"]
+                            deser_start = time.perf_counter()
+                            kv_raw = self._deserialize_kv(raw, fmt)
+                            batch_deser_ms += (time.perf_counter() - deser_start) * 1000.0
                         except Exception:
                             continue
-                        loaded_by_range[(start, end, hash_hex)] = self._finalize_loaded_kv(
+                        if kv_raw is None:
+                            continue
+                        loaded_by_range[key] = self._finalize_loaded_kv(
                             kv_raw,
                             kv_cache_layer,
                             expected_tokens=end - start,
@@ -2383,8 +2610,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         expected_tokens=end - start,
                     )
                 if kv_chunk is None:
+                    _ttft_log(
+                        "load_and_inject",
+                        req=req.req_id,
+                        layer=layer_name,
+                        result="miss_chunked",
+                        chunks=len(valid_ranges),
+                        stage_wait_ms=f"{stage_wait_ms:.3f}",
+                        batch_meta_ms=f"{batch_meta_ms:.3f}",
+                        batch_download_ms=f"{batch_download_ms:.3f}",
+                        batch_deser_ms=f"{batch_deser_ms:.3f}",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return
                 chunks.append((start, end, kv_chunk))
+            inject_start = time.perf_counter()
             for start, end, kv_chunk in chunks:
                 _inject_kv_into_layer(
                     kv_cache_layer,
@@ -2392,20 +2632,59 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     req.slot_mapping[start:end],
                     attn_metadata,
                 )
+            inject_ms = (time.perf_counter() - inject_start) * 1000.0
             self._trace_pipeline("load_end_chunked", layer_name, req)
+            _ttft_log(
+                "load_and_inject",
+                req=req.req_id,
+                layer=layer_name,
+                result="ok_chunked",
+                chunks=len(chunks),
+                tokens=int(req.slot_mapping.numel()),
+                stage_wait_ms=f"{stage_wait_ms:.3f}",
+                batch_meta_ms=f"{batch_meta_ms:.3f}",
+                batch_download_ms=f"{batch_download_ms:.3f}",
+                batch_deser_ms=f"{batch_deser_ms:.3f}",
+                inject_ms=f"{inject_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return
 
+        load_start = time.perf_counter()
         kv_cache = self._load_layer_kv(layer_name, kv_cache_layer, req)
+        load_ms = (time.perf_counter() - load_start) * 1000.0
         if kv_cache is None:
             self._trace_pipeline("load_end_miss", layer_name, req)
+            _ttft_log(
+                "load_and_inject",
+                req=req.req_id,
+                layer=layer_name,
+                result="miss",
+                stage_wait_ms=f"{stage_wait_ms:.3f}",
+                load_ms=f"{load_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return
+        inject_start = time.perf_counter()
         _inject_kv_into_layer(
             kv_cache_layer,
             kv_cache,
             req.slot_mapping,
             attn_metadata,
         )
+        inject_ms = (time.perf_counter() - inject_start) * 1000.0
         self._trace_pipeline("load_end", layer_name, req)
+        _ttft_log(
+            "load_and_inject",
+            req=req.req_id,
+            layer=layer_name,
+            result="ok",
+            tokens=int(req.slot_mapping.numel()),
+            stage_wait_ms=f"{stage_wait_ms:.3f}",
+            load_ms=f"{load_ms:.3f}",
+            inject_ms=f"{inject_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
 
     def _save_layer_batched(
         self,
@@ -2539,7 +2818,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             folder_abs = os.path.join(self._storage_path, hash_hex)
 
         folder_rel = os.path.basename(folder_abs)
-        rel_path = os.path.join(folder_rel, f"{layer_name}.safetensors")
+        fmt = self._radix_serialize_format
+        rel_path = os.path.join(folder_rel, f"{layer_name}{self._get_kv_ext(fmt)}")
         try:
             num_tokens = int(req.slot_mapping.numel())
         except Exception:
@@ -2551,6 +2831,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             folder_abs=folder_abs,
             num_tokens=num_tokens,
             layer_name=layer_name,
+            fmt=fmt,
             kv_layer=kv_layer,
             attn_metadata=attn_metadata,
             req=req,
@@ -2594,17 +2875,29 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_slot_mapping,
             plan.attn_metadata,
         )
-        try:
-            data = safetensors.torch.save({"kv_cache": kv_cache.detach().cpu()})
-        except Exception:
+        fmt = plan.fmt
+        data = self._serialize_kv(kv_cache, fmt)
+        rel_path = plan.rel_path
+        if data is None and fmt != "safetensors":
             self._release_write_progress(plan.rel_path, plan.num_tokens)
+            fmt = "safetensors"
+            rel_path = os.path.join(
+                os.path.basename(plan.folder_abs),
+                f"{plan.layer_name}{self._get_kv_ext(fmt)}",
+            )
+            if self._reserve_write_progress(rel_path, plan.num_tokens):
+                return None
+            data = self._serialize_kv(kv_cache, fmt)
+        if data is None:
+            self._release_write_progress(rel_path, plan.num_tokens)
             return None
         return _LayerWriteTask(
-            rel_path=plan.rel_path,
+            rel_path=rel_path,
             folder_abs=plan.folder_abs,
             data=data,
             num_tokens=plan.num_tokens,
             layer_name=plan.layer_name,
+            fmt=fmt,
             token_ids=req.token_ids,
             mm_hashes=req.mm_hashes,
         )
@@ -2644,6 +2937,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     task.token_ids,
                     task.mm_hashes,
                     folder_abs=task.folder_abs,
+                    ext=self._get_kv_ext(task.fmt),
                 )
                 try:
                     with open(filename, "wb") as f:
@@ -2688,6 +2982,24 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok,
             )
             if ok:
+                if self._radix_offset_meta and self._v1_meta is not None:
+                    try:
+                        offset_info = self._v1_storage.get_record_info(task.rel_path)
+                    except Exception:
+                        offset_info = None
+                    if offset_info is not None:
+                        self._store_offset_meta(
+                            task.rel_path,
+                            task.layer_name,
+                            task.num_tokens,
+                            offset_info[0],
+                            offset_info[1],
+                            task.fmt,
+                        )
+                        self._cache_offset_meta_info(
+                            task.rel_path,
+                            (int(offset_info[0]), int(offset_info[1]), task.fmt),
+                        )
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
                 continue
             self._release_write_progress(task.rel_path, task.num_tokens)
@@ -2696,6 +3008,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 task.token_ids,
                 task.mm_hashes,
                 folder_abs=task.folder_abs,
+                ext=self._get_kv_ext(task.fmt),
             )
             try:
                 with open(filename, "wb") as f:
@@ -2799,6 +3112,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             offset_info[0],
                             offset_info[1],
                             fmt,
+                        )
+                        self._cache_offset_meta_info(
+                            rel_path,
+                            (int(offset_info[0]), int(offset_info[1]), fmt),
                         )
                     else:
                         ok = self._v1_storage.upload(rel_path, data)
@@ -2962,7 +3279,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         seen: set[str] = set()
         for root in roots:
             for fn in os.listdir(root):
-                    if not fn.endswith(".safetensors"):
+                    if not (fn.endswith(".safetensors") or fn.endswith(".kvbin")):
                         continue
                     rel_path = os.path.join(hash_id, fn)
                     if rel_path in seen:
@@ -2990,6 +3307,72 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             rel_fallback = os.path.join(folder_rel, f"{layer_name}.safetensors")
             return [(rel_primary, "raw"), (rel_fallback, "safetensors")]
         return [(rel_primary, "safetensors")]
+
+    def _get_kv_rel_paths_for_load(
+        self, folder_rel: str, layer_name: str
+    ) -> list[tuple[str, str]]:
+        return [
+            (rel_path, fmt)
+            for rel_path, fmt, _info in self._get_kv_load_candidates(
+                folder_rel, layer_name
+            )
+        ]
+
+    def _get_kv_load_candidates(
+        self, folder_rel: str, layer_name: str
+    ) -> list[tuple[str, str, Optional[tuple[int, int, str]]]]:
+        candidates = self._get_kv_rel_paths(folder_rel, layer_name)
+        if not self._radix_offset_meta or self._v1_meta is None:
+            return [(rel_path, fmt, None) for rel_path, fmt in candidates]
+        existing: list[tuple[str, str, Optional[tuple[int, int, str]]]] = []
+        for rel_path, fmt in candidates:
+            info, _meta_ms, _cache_hit = self._get_offset_meta_info(rel_path)
+            if info is not None:
+                existing.append((rel_path, info[2] or fmt, info))
+        if existing:
+            return existing
+        return [(rel_path, fmt, None) for rel_path, fmt in candidates]
+
+    def _get_kv_stage_rel_paths(self, folder_rel: str, layer_name: str) -> list[str]:
+        candidates = self._get_kv_rel_paths_for_load(folder_rel, layer_name)
+        if len(candidates) == 1:
+            return [candidates[0][0]]
+        # Staging runs before first token, so avoid probing fallback formats here.
+        # The load path still keeps backward-compatible fallback if the primary
+        # format is not present.
+        primary, _fmt = self._get_kv_rel_paths(folder_rel, layer_name)[0]
+        return [primary]
+
+    def _get_offset_meta_info(
+        self, rel_path: str
+    ) -> tuple[Optional[tuple[int, int, str]], float, bool]:
+        if not self._radix_offset_meta or self._v1_meta is None:
+            return None, 0.0, False
+        with self._offset_meta_cache_lock:
+            cached = self._offset_meta_cache.get(rel_path)
+        if cached is not None:
+            return cached, 0.0, True
+
+        meta_start = time.perf_counter()
+        try:
+            meta = self._v1_meta.get_metadata(rel_path)
+        except Exception:
+            meta = None
+        meta_ms = (time.perf_counter() - meta_start) * 1000.0
+        info = self._decode_offset_meta(meta) if meta is not None else None
+        if info is not None:
+            self._cache_offset_meta_info(rel_path, info)
+        return info, meta_ms, False
+
+    def _cache_offset_meta_info(
+        self, rel_path: str, info: tuple[int, int, str]
+    ) -> None:
+        if self._offset_meta_cache_max <= 0:
+            return
+        with self._offset_meta_cache_lock:
+            if len(self._offset_meta_cache) >= self._offset_meta_cache_max:
+                self._offset_meta_cache.clear()
+            self._offset_meta_cache[rel_path] = info
 
     def _serialize_kv(self, kv_cache: torch.Tensor, fmt: str) -> Optional[bytes]:
         if fmt == "raw":
