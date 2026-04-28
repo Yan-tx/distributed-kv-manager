@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional, Tuple
 
 import torch
@@ -10,6 +12,24 @@ import torch
 from distributed_kv_manager.storage.base import AbstractStorage
 
 logger = logging.getLogger("V1LayeredStorage")
+
+
+def _ttft_trace_enabled() -> bool:
+    return str(os.getenv("DKV_TTFT_TRACE", "0")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ttft_log(event: str, **fields) -> None:
+    if not _ttft_trace_enabled():
+        return
+    parts = [f"{k}={v}" for k, v in fields.items()]
+    msg = f"[ttft_trace] event={event} {' '.join(parts)}"
+    logger.info(msg)
+    print(msg, flush=True)
 
 
 class V1LayeredStorage(AbstractStorage):
@@ -44,6 +64,18 @@ class V1LayeredStorage(AbstractStorage):
         self._remote_write_metrics_log = self._resolve_remote_write_metrics_log(
             remote_write_metrics_log
         )
+        async_stage_workers = self._resolve_async_stage_workers()
+        self._async_stage_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=async_stage_workers,
+                thread_name_prefix="v1-layered-stage",
+            )
+            if async_stage_workers > 0
+            else None
+        )
+        self._async_stage_lock = threading.Lock()
+        self._async_stage_futures: set[Future[bool]] = set()
+        self._async_stage_max_pending = self._resolve_async_stage_max_pending()
 
     # -------- helpers --------
 
@@ -117,10 +149,77 @@ class V1LayeredStorage(AbstractStorage):
             type(self._remote).__name__,
         )
 
+    @staticmethod
+    def _resolve_async_stage_workers() -> int:
+        raw = os.getenv("DKV_LAYERED_ASYNC_STAGE_WORKERS", "2").strip()
+        try:
+            return max(0, int(raw))
+        except Exception:
+            return 2
+
+    @staticmethod
+    def _resolve_async_stage_max_pending() -> int:
+        raw = os.getenv("DKV_LAYERED_ASYNC_STAGE_MAX_PENDING", "256").strip()
+        try:
+            return max(0, int(raw))
+        except Exception:
+            return 256
+
+    def _drop_done_stage_futures_locked(self) -> None:
+        done = [f for f in self._async_stage_futures if f.done()]
+        for future in done:
+            self._async_stage_futures.discard(future)
+
+    def _local_stage_upload_task(self, file_path: str, data: bytes) -> bool:
+        start = time.perf_counter()
+        try:
+            ok = bool(self._local.upload(file_path, data))
+            result = "ok" if ok else "local_failed"
+        except Exception:
+            ok = False
+            result = "exception"
+        _ttft_log(
+            "v1_layered_stage_async",
+            path=file_path,
+            result=result,
+            bytes=len(data),
+            elapsed_ms=f"{(time.perf_counter() - start) * 1000.0:.3f}",
+        )
+        return ok
+
+    def _submit_async_local_stage(self, file_path: str, data: bytes) -> str:
+        executor = self._async_stage_executor
+        if executor is None:
+            return "disabled"
+        with self._async_stage_lock:
+            self._drop_done_stage_futures_locked()
+            if (
+                self._async_stage_max_pending > 0
+                and len(self._async_stage_futures) >= self._async_stage_max_pending
+            ):
+                _ttft_log(
+                    "v1_layered_stage_async",
+                    path=file_path,
+                    result="skipped_pending_full",
+                    pending=len(self._async_stage_futures),
+                    bytes=len(data),
+                )
+                return "skipped_pending_full"
+            future = executor.submit(self._local_stage_upload_task, file_path, data)
+            self._async_stage_futures.add(future)
+
+        def _cleanup(done_future: Future[bool]) -> None:
+            with self._async_stage_lock:
+                self._async_stage_futures.discard(done_future)
+
+        future.add_done_callback(_cleanup)
+        return "submitted"
+
     # -------- AbstractStorage 接口 --------
 
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         """远端始终写入；需要缓存的层额外写本地。"""
+        trace_start = time.perf_counter()
         use_local = self._should_use_local(file_path)
         # 远端始终写入
         remote_start = time.perf_counter()
@@ -136,7 +235,11 @@ class V1LayeredStorage(AbstractStorage):
 
         local_ok = True
         if use_local:
+            local_start = time.perf_counter()
             local_ok = self._local.upload(file_path, data)
+            local_elapsed_ms = (time.perf_counter() - local_start) * 1000.0
+        else:
+            local_elapsed_ms = 0.0
 
         logger.debug(
             "V1LayeredStorage.upload path=%s use_local=%s remote_ok=%s local_ok=%s",
@@ -145,30 +248,279 @@ class V1LayeredStorage(AbstractStorage):
             remote_ok,
             local_ok,
         )
+        _ttft_log(
+            "v1_layered_upload",
+            path=file_path,
+            bytes=len(data),
+            use_local=use_local,
+            remote_ok=remote_ok,
+            local_ok=local_ok,
+            remote_ms=f"{remote_elapsed_ms:.3f}",
+            local_ms=f"{local_elapsed_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return bool(remote_ok and local_ok)
+
+    def upload_with_info(
+        self, file_path: str, data: bytes
+    ) -> Optional[tuple[int, int]]:
+        trace_start = time.perf_counter()
+        use_local = self._should_use_local(file_path)
+        remote_start = time.perf_counter()
+        remote_info: Optional[tuple[int, int]] = None
+        upload_with_info_fn = getattr(self._remote, "upload_with_info", None)
+        if callable(upload_with_info_fn):
+            try:
+                remote_info = upload_with_info_fn(file_path, data)
+                remote_ok = remote_info is not None
+            except Exception:
+                remote_ok = False
+        else:
+            remote_ok = bool(self._remote.upload(file_path, data))
+            if remote_ok:
+                remote_info = self.get_record_info(file_path)
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
+
+        local_ok = True
+        local_ms = 0.0
+        if use_local:
+            local_start = time.perf_counter()
+            local_ok = bool(self._local.upload(file_path, data))
+            local_ms = (time.perf_counter() - local_start) * 1000.0
+
+        _ttft_log(
+            "v1_layered_upload_with_info",
+            path=file_path,
+            bytes=len(data),
+            use_local=use_local,
+            remote_ok=remote_ok,
+            local_ok=local_ok,
+            has_info=remote_info is not None,
+            remote_ms=f"{remote_ms:.3f}",
+            local_ms=f"{local_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        if not (remote_ok and local_ok):
+            return None
+        return remote_info
+
+    def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
+        info_fn = getattr(self._remote, "get_record_info", None)
+        if not callable(info_fn):
+            return None
+        try:
+            return info_fn(file_path)
+        except Exception:
+            return None
 
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
         """优先从本地读取被缓存的层，否则回退到远端。
 
         当启用 `_stage_remote_to_local` 时，非前层也会先尝试本地；
-        若远端命中则异步语义上进行读回填（这里用同步 best-effort 写入）。
+        若远端命中则异步 best-effort 写入本地，避免 local 回填阻塞 TTFT。
         """
-        use_local = self._should_use_local(file_path) or self._stage_remote_to_local
+        trace_start = time.perf_counter()
+        front_local = self._should_use_local(file_path)
+        use_local = front_local or self._stage_remote_to_local
+        local_ms = 0.0
+        remote_ms = 0.0
+        stage_ms = 0.0
+        stage_mode = "none"
         if use_local:
-            data = self._local.download(file_path)
+            local_start = time.perf_counter()
+            should_download_local = front_local
+            if not should_download_local:
+                try:
+                    should_download_local = self._local.exists(file_path)
+                except Exception:
+                    should_download_local = False
+            data = self._local.download(file_path) if should_download_local else None
+            local_ms = (time.perf_counter() - local_start) * 1000.0
             if data is not None:
                 logger.debug("V1LayeredStorage.download hit local for %s", file_path)
+                _ttft_log(
+                    "v1_layered_download",
+                    path=file_path,
+                    result="local_hit",
+                    bytes=len(data),
+                    use_local=use_local,
+                    local_ms=f"{local_ms:.3f}",
+                    remote_ms=f"{remote_ms:.3f}",
+                    stage_ms=f"{stage_ms:.3f}",
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return data
 
         # 回退到远端
+        remote_start = time.perf_counter()
         data = self._remote.download(file_path)
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if data is not None:
             logger.debug("V1LayeredStorage.download hit remote for %s", file_path)
             if self._stage_remote_to_local:
+                stage_start = time.perf_counter()
+                stage_mode = self._submit_async_local_stage(file_path, data)
+                stage_ms = (time.perf_counter() - stage_start) * 1000.0
+            _ttft_log(
+                "v1_layered_download",
+                path=file_path,
+                result="remote_hit",
+                bytes=len(data),
+                use_local=use_local,
+                local_ms=f"{local_ms:.3f}",
+                remote_ms=f"{remote_ms:.3f}",
+                stage_ms=f"{stage_ms:.3f}",
+                stage_mode=stage_mode,
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
+        else:
+            _ttft_log(
+                "v1_layered_download",
+                path=file_path,
+                result="miss",
+                bytes=0,
+                use_local=use_local,
+                local_ms=f"{local_ms:.3f}",
+                remote_ms=f"{remote_ms:.3f}",
+                stage_ms=f"{stage_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
+        return data
+
+    def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
+        trace_start = time.perf_counter()
+        if not file_paths:
+            return []
+
+        results: list[Optional[bytes]] = [None] * len(file_paths)
+        remote_items: list[tuple[int, str]] = []
+        local_hits = 0
+        local_ms = 0.0
+        stage_submit_ms = 0.0
+
+        for idx, file_path in enumerate(file_paths):
+            front_local = self._should_use_local(file_path)
+            use_local = front_local or self._stage_remote_to_local
+            if not use_local:
+                remote_items.append((idx, file_path))
+                continue
+            local_start = time.perf_counter()
+            should_download_local = front_local
+            if not should_download_local:
                 try:
-                    _ = self._local.upload(file_path, data)
+                    should_download_local = self._local.exists(file_path)
                 except Exception:
-                    pass
+                    should_download_local = False
+            data = self._local.download(file_path) if should_download_local else None
+            local_ms += (time.perf_counter() - local_start) * 1000.0
+            if data is None:
+                remote_items.append((idx, file_path))
+                continue
+            results[idx] = data
+            local_hits += 1
+
+        remote_hits = 0
+        remote_ms = 0.0
+        if remote_items:
+            remote_paths = [path for _idx, path in remote_items]
+            remote_start = time.perf_counter()
+            batch_fn = getattr(self._remote, "download_batch", None)
+            if callable(batch_fn):
+                try:
+                    remote_list = batch_fn(remote_paths)
+                except Exception:
+                    remote_list = None
+            else:
+                remote_list = None
+            if remote_list is None or len(remote_list) != len(remote_paths):
+                remote_list = [self._remote.download(path) for path in remote_paths]
+            remote_ms = (time.perf_counter() - remote_start) * 1000.0
+
+            for (idx, path), data in zip(remote_items, remote_list):
+                if data is None:
+                    continue
+                results[idx] = data
+                remote_hits += 1
+                if self._stage_remote_to_local:
+                    stage_start = time.perf_counter()
+                    self._submit_async_local_stage(path, data)
+                    stage_submit_ms += (time.perf_counter() - stage_start) * 1000.0
+
+        _ttft_log(
+            "v1_layered_download_batch",
+            paths=len(file_paths),
+            local_hits=local_hits,
+            remote_hits=remote_hits,
+            misses=sum(1 for item in results if item is None),
+            local_ms=f"{local_ms:.3f}",
+            remote_ms=f"{remote_ms:.3f}",
+            stage_ms=f"{stage_submit_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        return results
+
+    def download_by_offset(
+        self, file_path: str, offset: int, size: int
+    ) -> Optional[bytes]:
+        trace_start = time.perf_counter()
+        front_local = self._should_use_local(file_path)
+        use_local = front_local or self._stage_remote_to_local
+        local_ms = 0.0
+        remote_ms = 0.0
+        stage_ms = 0.0
+        stage_mode = "none"
+
+        if use_local:
+            local_start = time.perf_counter()
+            should_download_local = front_local
+            if not should_download_local:
+                try:
+                    should_download_local = self._local.exists(file_path)
+                except Exception:
+                    should_download_local = False
+            data = self._local.download(file_path) if should_download_local else None
+            local_ms = (time.perf_counter() - local_start) * 1000.0
+            if data is not None:
+                _ttft_log(
+                    "v1_layered_download_offset",
+                    path=file_path,
+                    result="local_hit",
+                    bytes=len(data),
+                    local_ms=f"{local_ms:.3f}",
+                    remote_ms=f"{remote_ms:.3f}",
+                    stage_ms=f"{stage_ms:.3f}",
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
+                return data
+
+        remote_start = time.perf_counter()
+        offset_fn = getattr(self._remote, "download_by_offset", None)
+        if callable(offset_fn):
+            try:
+                data = offset_fn(file_path, offset, size)
+            except Exception:
+                data = None
+        else:
+            data = None
+        if data is None:
+            data = self._remote.download(file_path)
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
+        if data is not None and self._stage_remote_to_local:
+            stage_start = time.perf_counter()
+            stage_mode = self._submit_async_local_stage(file_path, data)
+            stage_ms = (time.perf_counter() - stage_start) * 1000.0
+
+        _ttft_log(
+            "v1_layered_download_offset",
+            path=file_path,
+            result="remote_hit" if data is not None else "miss",
+            bytes=len(data) if data is not None else 0,
+            local_ms=f"{local_ms:.3f}",
+            remote_ms=f"{remote_ms:.3f}",
+            stage_ms=f"{stage_ms:.3f}",
+            stage_mode=stage_mode,
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return data
 
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
@@ -184,21 +536,57 @@ class V1LayeredStorage(AbstractStorage):
 
         Returns True if local already had the file or stage succeeds.
         """
+        trace_start = time.perf_counter()
         if not self._stage_remote_to_local:
             return False
         if self._local.exists(file_path):
+            _ttft_log(
+                "v1_layered_stage",
+                path=file_path,
+                result="local_exists",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return True
+        remote_start = time.perf_counter()
         data = self._remote.download(file_path)
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if data is None:
+            _ttft_log(
+                "v1_layered_stage",
+                path=file_path,
+                result="remote_miss",
+                remote_ms=f"{remote_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return False
         try:
-            return bool(self._local.upload(file_path, data))
+            local_start = time.perf_counter()
+            ok = bool(self._local.upload(file_path, data))
+            local_ms = (time.perf_counter() - local_start) * 1000.0
+            _ttft_log(
+                "v1_layered_stage",
+                path=file_path,
+                result="ok" if ok else "local_failed",
+                bytes=len(data),
+                remote_ms=f"{remote_ms:.3f}",
+                local_ms=f"{local_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
+            return ok
         except Exception:
+            _ttft_log(
+                "v1_layered_stage",
+                path=file_path,
+                result="exception",
+                remote_ms=f"{remote_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return False
 
     def stage_remote_to_local_batch(
         self, file_paths: list[str]
     ) -> list[bool]:
+        trace_start = time.perf_counter()
         if not file_paths:
             return []
         if not self._stage_remote_to_local:
@@ -216,10 +604,17 @@ class V1LayeredStorage(AbstractStorage):
                 missing_idx.append(i)
 
         if not missing_idx:
+            _ttft_log(
+                "v1_layered_stage_batch",
+                paths=len(file_paths),
+                missing=0,
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return results
 
         missing_paths = [file_paths[i] for i in missing_idx]
         raw_list: Optional[list[Optional[bytes]]] = None
+        remote_start = time.perf_counter()
         batch_fn = getattr(self._remote, "download_batch", None)
         if callable(batch_fn):
             try:
@@ -228,15 +623,30 @@ class V1LayeredStorage(AbstractStorage):
                 raw_list = None
         if raw_list is None or len(raw_list) != len(missing_paths):
             raw_list = [self._remote.download(p) for p in missing_paths]
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
 
+        local_ms = 0.0
+        hit_count = 0
         for idx, raw in zip(missing_idx, raw_list):
             if raw is None:
                 results[idx] = False
                 continue
+            hit_count += 1
             try:
+                local_start = time.perf_counter()
                 results[idx] = bool(self._local.upload(file_paths[idx], raw))
+                local_ms += (time.perf_counter() - local_start) * 1000.0
             except Exception:
                 results[idx] = False
+        _ttft_log(
+            "v1_layered_stage_batch",
+            paths=len(file_paths),
+            missing=len(missing_paths),
+            remote_hits=hit_count,
+            remote_ms=f"{remote_ms:.3f}",
+            local_ms=f"{local_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return results
 
     def pack_kv_data(  # type: ignore[override]
