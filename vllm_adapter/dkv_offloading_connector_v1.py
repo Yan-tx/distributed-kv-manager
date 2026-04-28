@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import hashlib
 
 import logging
+import os
+import time
 import torch
 
 from vllm.config import VllmConfig
@@ -35,6 +37,24 @@ from distributed_kv_manager.engine import (
 )
 
 logger = init_logger(__name__)
+
+
+def _ttft_trace_enabled() -> bool:
+    return str(os.getenv("DKV_TTFT_TRACE", "0")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ttft_log(event: str, **fields: Any) -> None:
+    if not _ttft_trace_enabled():
+        return
+    parts = [f"{k}={v}" for k, v in fields.items()]
+    msg = f"[ttft_trace] event={event} {' '.join(parts)}"
+    logger.info(msg)
+    print(msg, flush=True)
 
 
 @dataclass
@@ -98,9 +118,16 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
         pass
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
+        trace_start = time.perf_counter()
         # Execute load plan: try retrieving full prompt KV via engine to fill caches.
         meta = self._ensure_worker_meta()
         if not meta.reqs_to_load:
+            _ttft_log(
+                "connector_start_load_kv",
+                result="skip",
+                load_reqs=0,
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return
         # In v1 worker, we can access forward_context.attn_metadata and kv caches mapping by layer name.
         # Here we simply call engine.retrieve_kv once per request to fill caches, which is coarse but functional.
@@ -110,9 +137,22 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
                 req = forward_context.requests.get(req_id)
                 if req is None:
                     continue
+                req_start = time.perf_counter()
                 self._engine_should_retrieve_and_retrieve_full(forward_context, req)
+                _ttft_log(
+                    "connector_load_req",
+                    req=req_id,
+                    items=len(items),
+                    elapsed_ms=f"{(time.perf_counter() - req_start) * 1000.0:.3f}",
+                )
             except Exception:
                 self._logger.exception("load_kv failed for req=%s", req_id)
+        _ttft_log(
+            "connector_start_load_kv",
+            result="done",
+            load_reqs=len(meta.reqs_to_load),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # Synchronous path: nothing to wait.
@@ -129,9 +169,16 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
         return
 
     def wait_for_save(self) -> None:
+        trace_start = time.perf_counter()
         # Execute store plan: slice per request and call engine.store_kv per slice.
         meta = self._ensure_worker_meta()
         if not meta.reqs_to_store:
+            _ttft_log(
+                "connector_wait_for_save",
+                result="skip",
+                store_reqs=0,
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return
         try:
             fc = self._last_forward_context  # set by scheduler->worker plumbing in vLLM
@@ -145,9 +192,23 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
                 if req is None:
                     continue
                 for it in items:
+                    item_start = time.perf_counter()
                     self._engine_store_slice(fc, req, it.start_token, it.end_token)
+                    _ttft_log(
+                        "connector_store_item",
+                        req=req_id,
+                        start=it.start_token,
+                        end=it.end_token,
+                        elapsed_ms=f"{(time.perf_counter() - item_start) * 1000.0:.3f}",
+                    )
             except Exception:
                 self._logger.exception("wait_for_save store failed for req=%s", req_id)
+        _ttft_log(
+            "connector_wait_for_save",
+            result="done",
+            store_reqs=len(meta.reqs_to_store),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         # We run synchronously, so we can return finished immediately
@@ -157,14 +218,31 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
+        trace_start = time.perf_counter()
         # 尝试基于完整 prompt 判断是否已有外部缓存可复用。
         matched_tokens = self._find_hit_tokens(request)
         if matched_tokens <= 0:
+            _ttft_log(
+                "connector_get_num_new_matched_tokens",
+                req=getattr(request, "request_id", ""),
+                result="miss",
+                num_computed=int(num_computed_tokens),
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             return 0, False
         # 记录命中以便后续 build_connector_meta 下发加载计划
         self._requests_need_load[request.request_id] = request
         # 返回还需加载的 token 数（scheduler 期望对齐块大小）
         delta = max(0, matched_tokens - num_computed_tokens)
+        _ttft_log(
+            "connector_get_num_new_matched_tokens",
+            req=getattr(request, "request_id", ""),
+            result="hit",
+            matched=matched_tokens,
+            delta=delta,
+            num_computed=int(num_computed_tokens),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return delta, False
 
     def update_state_after_alloc(
@@ -180,6 +258,7 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
             self._requests_need_load[request.request_id] = request
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+        trace_start = time.perf_counter()
         # Plan: for each request, store any newly produced prompt tokens since last plan.
         reqs_to_store: dict[str, list[DKVTransferItem]] = {}
         reqs_to_load: dict[str, list[DKVTransferItem]] = {}
@@ -264,6 +343,14 @@ class DKVOffloadingConnector(KVConnectorBase_V1):
         self._connector_metadata = meta
         # 新一轮计划后清理待加载标记（只用一次）
         self._requests_need_load.clear()
+        _ttft_log(
+            "connector_build_meta",
+            load_reqs=len(reqs_to_load),
+            store_reqs=len(reqs_to_store),
+            load_items=sum(len(v) for v in reqs_to_load.values()),
+            store_items=sum(len(v) for v in reqs_to_store.values()),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return meta
 
     def update_connector_output(self, connector_output: Any):

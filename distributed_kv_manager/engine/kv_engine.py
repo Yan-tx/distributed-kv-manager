@@ -30,6 +30,25 @@ if not logger.handlers:
     ch.setFormatter(formatter)
     logger.addHandler(ch)
 
+
+def _ttft_trace_enabled() -> bool:
+    return str(os.getenv("DKV_TTFT_TRACE", "0")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ttft_log(event: str, **fields) -> None:
+    if not _ttft_trace_enabled():
+        return
+    parts = [f"{k}={v}" for k, v in fields.items()]
+    msg = f"[ttft_trace] event={event} {' '.join(parts)}"
+    logger.info(msg)
+    print(msg, flush=True)
+
+
 class KVEngine(DistributedKVEngineBase):
     """
     分布式 KV 引擎，封装KV存取。
@@ -248,6 +267,7 @@ class KVEngine(DistributedKVEngineBase):
         - status == 1 表示写入完成，可以命中
         - 其他情况视为 MISS
         """
+        trace_start = time.perf_counter()
         input_tokens = model_input.input_tokens
         seq_lens = model_input.attn_metadata.seq_lens
         stable_key_arg = kwargs.get("stable_key")
@@ -271,33 +291,112 @@ class KVEngine(DistributedKVEngineBase):
             )
 
             if meta is None or meta.status != 1:
+                _ttft_log(
+                    "kv_should_retrieve",
+                    result="miss_meta",
+                    seq_idx=seq_idx,
+                    seq_len=int(seq_len),
+                    key=file_path,
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return RetrieveStatus.MISS
             try:
+                download_start = time.perf_counter()
                 kv_bytes_exist = self._storage_download_kv_bytes(file_path)
+                download_ms = (time.perf_counter() - download_start) * 1000.0
                 if kv_bytes_exist is None:
+                    _ttft_log(
+                        "kv_should_retrieve",
+                        result="miss_storage",
+                        seq_idx=seq_idx,
+                        seq_len=int(seq_len),
+                        key=file_path,
+                        download_ms=f"{download_ms:.3f}",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return RetrieveStatus.MISS
+                parse_start = time.perf_counter()
                 info_exist = self._storage.extract_payload_info(kv_bytes_exist)
+                parse_ms = (time.perf_counter() - parse_start) * 1000.0
                 pm_exist = info_exist.get("payload_meta", {}) if isinstance(info_exist, dict) else {}
                 exist_slots_len = int(pm_exist.get("slots_len", 0) or 0)
                 if exist_slots_len < int(getattr(self, "_min_store_tokens", 16)):
+                    _ttft_log(
+                        "kv_should_retrieve",
+                        result="miss_short",
+                        seq_idx=seq_idx,
+                        seq_len=int(seq_len),
+                        key=file_path,
+                        slots_len=exist_slots_len,
+                        download_ms=f"{download_ms:.3f}",
+                        parse_ms=f"{parse_ms:.3f}",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return RetrieveStatus.MISS
                 try:
+                    hash_start = time.perf_counter()
                     expected_hash = self._get_cached_tokens_hash(
                         model_input,
                         seq_idx,
                         current_tokens,
                         length=exist_slots_len if exist_slots_len > 0 else None,
                     )
+                    hash_ms = (time.perf_counter() - hash_start) * 1000.0
                     stored_hash = str(pm_exist.get("tokens_hash", "")) if isinstance(pm_exist, dict) else ""
                     if not stored_hash or stored_hash != expected_hash:
+                        _ttft_log(
+                            "kv_should_retrieve",
+                            result="miss_hash",
+                            seq_idx=seq_idx,
+                            seq_len=int(seq_len),
+                            key=file_path,
+                            slots_len=exist_slots_len,
+                            download_ms=f"{download_ms:.3f}",
+                            parse_ms=f"{parse_ms:.3f}",
+                            hash_ms=f"{hash_ms:.3f}",
+                            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                        )
                         return RetrieveStatus.MISS
                 except Exception:
+                    _ttft_log(
+                        "kv_should_retrieve",
+                        result="miss_hash_exception",
+                        seq_idx=seq_idx,
+                        seq_len=int(seq_len),
+                        key=file_path,
+                        download_ms=f"{download_ms:.3f}",
+                        parse_ms=f"{parse_ms:.3f}",
+                        elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                    )
                     return RetrieveStatus.MISS
             except Exception:
+                _ttft_log(
+                    "kv_should_retrieve",
+                    result="exception",
+                    seq_idx=seq_idx,
+                    seq_len=int(seq_len),
+                    key=file_path,
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return RetrieveStatus.MISS
             if meta.is_expired():
+                _ttft_log(
+                    "kv_should_retrieve",
+                    result="miss_expired",
+                    seq_idx=seq_idx,
+                    seq_len=int(seq_len),
+                    key=file_path,
+                    elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                )
                 return RetrieveStatus.MISS
 
+        _ttft_log(
+            "kv_should_retrieve",
+            result="hit",
+            seqs=len(seq_lens),
+            tokens=int(sum(int(x) for x in seq_lens)),
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return RetrieveStatus.HIT
 
     def store_kv(
@@ -675,6 +774,16 @@ class KVEngine(DistributedKVEngineBase):
         # 显式参数传递 override
         stable_key_arg = kwargs.get("stable_key")
         retrieve_start_ts = time.time()
+        trace_start = time.perf_counter()
+        scan_ms = 0.0
+        meta_get_ms = 0.0
+        collect_download_ms = 0.0
+        collect_parse_ms = 0.0
+        collect_unpack_ms = 0.0
+        gpu_copy_ms = 0.0
+        kv_write_ms = 0.0
+        collected_blocks = 0
+        collected_bytes = 0
         
         input_tokens = model_input.input_tokens
         seq_lens = model_input.attn_metadata.seq_lens
@@ -699,7 +808,9 @@ class KVEngine(DistributedKVEngineBase):
         meta_index: dict[tuple[object, object], list[tuple[str, object]]] = {}
         etcd_prefix = getattr(self._meta, "prefix", "/kvmeta")
         try:
+            scan_start = time.perf_counter()
             full_keys = self._meta.scan_all_metadata_keys()
+            scan_ms = (time.perf_counter() - scan_start) * 1000.0
         except Exception:
             self._dbg("[retrieve] scan_all_metadata_keys failed")
             full_keys = []
@@ -711,7 +822,9 @@ class KVEngine(DistributedKVEngineBase):
                     rel = rel[len(etcd_prefix) + 1 :]
                 if isinstance(rel, str):
                     rel = rel.lstrip("/")
+                meta_start = time.perf_counter()
                 m = self._meta.get_metadata_by_full_key(full_key)
+                meta_get_ms += (time.perf_counter() - meta_start) * 1000.0
                 if m is None:
                     continue
                 if getattr(m, "status", None) != 1:
@@ -826,7 +939,11 @@ class KVEngine(DistributedKVEngineBase):
                 blocks = []  # list of (offset, key_tensor, value_tensor, block_len, block_slots)
                 def _collect_from_file(rel_path, meta_obj=None):
                     try:
+                        nonlocal collect_download_ms, collect_parse_ms, collect_unpack_ms
+                        nonlocal collected_blocks, collected_bytes
+                        download_start = time.perf_counter()
                         kvb = self._storage_download_kv_bytes(rel_path)
+                        collect_download_ms += (time.perf_counter() - download_start) * 1000.0
                         if kvb is None:
                             try:
                                 import os as _os
@@ -845,7 +962,10 @@ class KVEngine(DistributedKVEngineBase):
                             if kvb is None:
                                 self._dbg(f"[retrieve] skip {rel_path}: download None")
                                 return
+                        collected_bytes += len(kvb)
+                        parse_start = time.perf_counter()
                         info = self._storage.extract_payload_info(kvb)
+                        collect_parse_ms += (time.perf_counter() - parse_start) * 1000.0
                         pm = info.get("payload_meta", {}) if isinstance(info, dict) else {}
                         try:
                             nonlocal tokens_hash, expected_layers, payload_meta, payload_info
@@ -911,7 +1031,9 @@ class KVEngine(DistributedKVEngineBase):
                         except Exception:
                             return
                         try:
+                            unpack_start = time.perf_counter()
                             k_tensor, v_tensor = self._storage.unpack_kv_data(kvb)
+                            collect_unpack_ms += (time.perf_counter() - unpack_start) * 1000.0
                         except Exception:
                             return
                         try:
@@ -973,6 +1095,7 @@ class KVEngine(DistributedKVEngineBase):
                             block_slots = None
                         # store with sequence-relative offset (effective start after clamp)
                         blocks.append((eff_start, k_tensor, v_tensor, block_len, block_slots))
+                        collected_blocks += 1
                         self._dbg(f"[retrieve] collected block rel={rel_path} offset={eff_start} len={block_len} slots_len={None if block_slots is None else block_slots.numel()}")
                     except Exception:
                         return
@@ -1043,8 +1166,10 @@ class KVEngine(DistributedKVEngineBase):
                 restored_tokens_for_seq = 0
                 for offset, k_tensor, v_tensor, block_len, block_slots in blocks:
                     # move to device
+                    gpu_start = time.perf_counter()
                     k_tensor = k_tensor.to(input_tokens.device)
                     v_tensor = v_tensor.to(input_tokens.device)
+                    gpu_copy_ms += (time.perf_counter() - gpu_start) * 1000.0
                     for layer_idx in range(num_layers):
                         try:
                             layer_k = k_tensor[layer_idx]
@@ -1081,8 +1206,10 @@ class KVEngine(DistributedKVEngineBase):
                             if eff <= 0:
                                 continue
                             dest = _torch.arange(eff, dtype=_torch.long, device=input_tokens.device)
+                            write_start = time.perf_counter()
                             key_cache[seq_idx][dest] = layer_k[:eff].to(key_cache.dtype)
                             value_cache[seq_idx][dest] = layer_v[:eff].to(value_cache.dtype)
+                            kv_write_ms += (time.perf_counter() - write_start) * 1000.0
                             restored_tokens_for_seq += int(eff)
                         elif dims == 3:
                             if int(layer_k.shape[-2]) != num_heads or int(layer_k.shape[-1]) != head_dim:
@@ -1092,8 +1219,10 @@ class KVEngine(DistributedKVEngineBase):
                             if eff <= 0:
                                 continue
                             dest = _torch.arange(eff, dtype=_torch.long, device=input_tokens.device) + int(start_pos)
+                            write_start = time.perf_counter()
                             key_cache[dest] = layer_k[:eff].to(key_cache.dtype)
                             value_cache[dest] = layer_v[:eff].to(value_cache.dtype)
+                            kv_write_ms += (time.perf_counter() - write_start) * 1000.0
                             restored_tokens_for_seq += int(eff)
                         elif dims == 2:
                             hidden = int(key_cache.shape[1])
@@ -1108,8 +1237,10 @@ class KVEngine(DistributedKVEngineBase):
                             if eff <= 0:
                                 continue
                             dest = _torch.arange(eff, dtype=_torch.long, device=input_tokens.device) + int(start_pos)
+                            write_start = time.perf_counter()
                             key_cache[dest] = layer_k[:eff].to(key_cache.dtype)
                             value_cache[dest] = layer_v[:eff].to(value_cache.dtype)
+                            kv_write_ms += (time.perf_counter() - write_start) * 1000.0
                             restored_tokens_for_seq += int(eff)
 
                     # restored_tokens_for_seq updated per layer writes above
@@ -1164,6 +1295,25 @@ class KVEngine(DistributedKVEngineBase):
                     False,
                 )
             self._last_retrieve_stats = stats
+            _ttft_log(
+                "kv_retrieve",
+                result="partial",
+                seqs=len(seq_lens),
+                tokens=total_tokens,
+                restored=total_restored,
+                full_hits=recovered_sequences,
+                meta_keys=len(full_keys) if full_keys is not None else 0,
+                blocks=collected_blocks,
+                bytes=collected_bytes,
+                scan_ms=f"{scan_ms:.3f}",
+                meta_get_ms=f"{meta_get_ms:.3f}",
+                download_ms=f"{collect_download_ms:.3f}",
+                parse_ms=f"{collect_parse_ms:.3f}",
+                unpack_ms=f"{collect_unpack_ms:.3f}",
+                gpu_copy_ms=f"{gpu_copy_ms:.3f}",
+                kv_write_ms=f"{kv_write_ms:.3f}",
+                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+            )
             self._perf_record("retrieve_kv", time.time() - retrieve_start_ts, tokens=total_tokens)
             return None, False, model_input
 
@@ -1180,6 +1330,25 @@ class KVEngine(DistributedKVEngineBase):
             False,
         )
         self._perf_record("retrieve_kv", time.time() - retrieve_start_ts, tokens=total_tokens)
+        _ttft_log(
+            "kv_retrieve",
+            result="full",
+            seqs=len(seq_lens),
+            tokens=total_tokens,
+            restored=total_restored,
+            full_hits=recovered_sequences,
+            meta_keys=len(full_keys) if full_keys is not None else 0,
+            blocks=collected_blocks,
+            bytes=collected_bytes,
+            scan_ms=f"{scan_ms:.3f}",
+            meta_get_ms=f"{meta_get_ms:.3f}",
+            download_ms=f"{collect_download_ms:.3f}",
+            parse_ms=f"{collect_parse_ms:.3f}",
+            unpack_ms=f"{collect_unpack_ms:.3f}",
+            gpu_copy_ms=f"{gpu_copy_ms:.3f}",
+            kv_write_ms=f"{kv_write_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
         return None, False, model_input
 
     # ------------------ Debug helpers ------------------ #
