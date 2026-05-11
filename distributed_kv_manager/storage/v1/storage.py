@@ -78,6 +78,14 @@ class V1Storage:
             return download_fn(file_path, offset, size)
         return None
 
+    def download_by_offset_batch(
+        self, specs: list[tuple[str, int, int]]
+    ) -> Optional[list[Optional[bytes]]]:
+        download_fn = getattr(self._backend, "download_by_offset_batch", None)
+        if callable(download_fn):
+            return download_fn(specs)
+        return None
+
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
         batch_fn = getattr(self._backend, "upload_batch", None)
         if callable(batch_fn):

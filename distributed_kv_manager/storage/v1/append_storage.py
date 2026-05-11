@@ -471,6 +471,36 @@ class RadixAppendStorage(AbstractStorage):
             pass
         return data
 
+    def download_by_offset_batch(
+        self, specs: list[tuple[str, int, int]]
+    ) -> list[Optional[bytes]]:
+        if not specs:
+            return []
+        results: list[Optional[bytes]] = [None] * len(specs)
+        grouped: dict[str, list[tuple[int, int, int]]] = {}
+        for idx, (file_path, offset, size) in enumerate(specs):
+            if size <= 0:
+                continue
+            data_file = self._get_data_file(file_path)
+            grouped.setdefault(data_file, []).append((idx, int(offset), int(size)))
+
+        for data_file, items in grouped.items():
+            state = self._get_state(data_file, create=False)
+            if state is None:
+                continue
+            items.sort(key=lambda x: x[1])
+            with state.lock:
+                for idx, offset, size in items:
+                    try:
+                        state.handle.seek(offset)
+                        data = state.handle.read(size)
+                    except Exception:
+                        continue
+                    if len(data) != size:
+                        continue
+                    results[idx] = data
+        return results
+
     def _writer_loop(self) -> None:
         while True:
             batch: list[_AppendRecord] = []

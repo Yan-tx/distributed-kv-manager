@@ -523,6 +523,86 @@ class V1LayeredStorage(AbstractStorage):
         )
         return data
 
+    def download_by_offset_batch(
+        self, specs: list[tuple[str, int, int]]
+    ) -> list[Optional[bytes]]:
+        trace_start = time.perf_counter()
+        if not specs:
+            return []
+
+        results: list[Optional[bytes]] = [None] * len(specs)
+        remote_items: list[tuple[int, tuple[str, int, int]]] = []
+        local_hits = 0
+        local_ms = 0.0
+
+        for idx, (file_path, offset, size) in enumerate(specs):
+            front_local = self._should_use_local(file_path)
+            use_local = front_local or self._stage_remote_to_local
+            if not use_local:
+                remote_items.append((idx, (file_path, offset, size)))
+                continue
+            local_start = time.perf_counter()
+            should_download_local = front_local
+            if not should_download_local:
+                try:
+                    should_download_local = self._local.exists(file_path)
+                except Exception:
+                    should_download_local = False
+            data = self._local.download(file_path) if should_download_local else None
+            local_ms += (time.perf_counter() - local_start) * 1000.0
+            if data is None:
+                remote_items.append((idx, (file_path, offset, size)))
+                continue
+            results[idx] = data
+            local_hits += 1
+
+        remote_hits = 0
+        remote_ms = 0.0
+        stage_submit_ms = 0.0
+        if remote_items:
+            remote_specs = [spec for _idx, spec in remote_items]
+            remote_start = time.perf_counter()
+            batch_fn = getattr(self._remote, "download_by_offset_batch", None)
+            raw_list: Optional[list[Optional[bytes]]] = None
+            if callable(batch_fn):
+                try:
+                    raw_list = batch_fn(remote_specs)
+                except Exception:
+                    raw_list = None
+            if raw_list is None or len(raw_list) != len(remote_specs):
+                single_fn = getattr(self._remote, "download_by_offset", None)
+                if callable(single_fn):
+                    raw_list = [
+                        single_fn(path, offset, size)
+                        for path, offset, size in remote_specs
+                    ]
+                else:
+                    raw_list = [self._remote.download(path) for path, _offset, _size in remote_specs]
+            remote_ms = (time.perf_counter() - remote_start) * 1000.0
+
+            for (idx, (path, _offset, _size)), data in zip(remote_items, raw_list):
+                if data is None:
+                    continue
+                results[idx] = data
+                remote_hits += 1
+                if self._stage_remote_to_local:
+                    stage_start = time.perf_counter()
+                    self._submit_async_local_stage(path, data)
+                    stage_submit_ms += (time.perf_counter() - stage_start) * 1000.0
+
+        _ttft_log(
+            "v1_layered_download_offset_batch",
+            paths=len(specs),
+            local_hits=local_hits,
+            remote_hits=remote_hits,
+            misses=sum(1 for item in results if item is None),
+            local_ms=f"{local_ms:.3f}",
+            remote_ms=f"{remote_ms:.3f}",
+            stage_ms=f"{stage_submit_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        return results
+
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
         """本地/远端只要有一个存在即认为存在。"""
         use_local = self._should_use_local(file_path) or self._stage_remote_to_local

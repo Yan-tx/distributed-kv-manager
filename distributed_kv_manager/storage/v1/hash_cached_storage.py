@@ -152,6 +152,39 @@ class V1HashCachedStorage(AbstractStorage):
             self._cache.put(file_path, data)
         return data
 
+    def download_by_offset_batch(
+        self, specs: list[tuple[str, int, int]]
+    ) -> Optional[list[Optional[bytes]]]:
+        if not specs:
+            return []
+        results: list[Optional[bytes]] = [None] * len(specs)
+        missing: list[tuple[int, tuple[str, int, int]]] = []
+        for idx, (path, offset, size) in enumerate(specs):
+            data = self._cache.get(path)
+            if data is None:
+                missing.append((idx, (path, offset, size)))
+                continue
+            results[idx] = data
+        if missing:
+            fn = getattr(self._backend, "download_by_offset_batch", None)
+            missing_specs = [spec for _idx, spec in missing]
+            outs: Optional[list[Optional[bytes]]] = None
+            if callable(fn):
+                outs = fn(missing_specs)
+            if outs is None or len(outs) != len(missing_specs):
+                single_fn = getattr(self._backend, "download_by_offset", None)
+                if not callable(single_fn):
+                    return None
+                outs = [
+                    single_fn(path, offset, size)
+                    for path, offset, size in missing_specs
+                ]
+            for (idx, (path, _offset, _size)), data in zip(missing, outs):
+                if data is not None:
+                    self._cache.put(path, data)
+                results[idx] = data
+        return results
+
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
         fn = getattr(self._backend, "upload_batch", None)
         if not callable(fn):
