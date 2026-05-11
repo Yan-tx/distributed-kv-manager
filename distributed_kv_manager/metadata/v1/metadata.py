@@ -44,6 +44,30 @@ class V1MetadataClient:
     def put_metadata(self, meta: KVMetadata) -> None:
         self._manager.put_metadata(meta.file_path, meta, replicate=True)
 
+    def get_metadata_batch(self, keys: list[str]) -> list[Optional[KVMetadata]]:
+        batch_fn = getattr(self._manager, "get_metadata_batch", None)
+        if callable(batch_fn):
+            return batch_fn(keys)
+        return [self.get_metadata(key) for key in keys]
+
+    def get_raw(self, key: str) -> Optional[bytes]:
+        fn = getattr(self._manager, "get_raw", None)
+        if not callable(fn):
+            return None
+        return fn(key)
+
+    def get_raw_batch(self, keys: list[str]) -> list[Optional[bytes]]:
+        fn = getattr(self._manager, "get_raw_batch", None)
+        if callable(fn):
+            return fn(keys)
+        return [self.get_raw(key) for key in keys]
+
+    def put_raw(self, key: str, value: bytes) -> None:
+        fn = getattr(self._manager, "put_raw", None)
+        if not callable(fn):
+            return
+        fn(key, value, replicate=True)
+
     def update_access_time(self, key: str) -> None:
         meta = self._manager.get_metadata(key)
         if meta is None:
@@ -86,8 +110,9 @@ class V1MetadataClient:
             if cached:
                 positives_to_touch.append(folder_abs)
 
-        for idx, folder_abs in missing:
-            meta = self.get_metadata(key=folder_abs)
+        missing_keys = [folder_abs for _idx, folder_abs in missing]
+        missing_metas = self.get_metadata_batch(missing_keys)
+        for (idx, folder_abs), meta in zip(missing, missing_metas):
             exists = (
                 meta is not None
                 and getattr(meta, "status", 0) == 1

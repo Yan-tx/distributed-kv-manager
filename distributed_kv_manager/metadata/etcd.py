@@ -348,6 +348,105 @@ class KVMetadataManager:
             return None
         return KVMetadata.unpack(value)
 
+    def get_metadata_batch(self, keys: list[str]) -> list[Optional[KVMetadata]]:
+        """按逻辑 key 批量获取元数据，返回顺序与输入一致。"""
+        if not keys:
+            return []
+
+        clean_keys = [str(key).lstrip("/") for key in keys]
+        full_keys = [f"{self.prefix}/{key}" for key in clean_keys]
+
+        def _get_one(client: Etcd3Client, full_key: str) -> Optional[KVMetadata]:
+            value, _ = client.get(full_key)
+            if value is None:
+                return None
+            try:
+                return KVMetadata.unpack(value)
+            except Exception:
+                return None
+
+        try:
+            client = self.connection_pool.get_connection()
+            futures = [
+                self.thread_pool.submit(_get_one, client, full_key)
+                for full_key in full_keys
+            ]
+            return [future.result() for future in futures]
+        except Exception:
+            out: list[Optional[KVMetadata]] = []
+            for key in clean_keys:
+                try:
+                    out.append(self.get_metadata(key))
+                except Exception:
+                    out.append(None)
+            return out
+
+    def get_raw(self, key: str) -> Optional[bytes]:
+        """按逻辑 key 获取原始 bytes。用于非 KVMetadata 的辅助索引。"""
+
+        def _get(client: Etcd3Client):
+            clean_key = key.lstrip("/")
+            full_key = f"{self.prefix}/{clean_key}"
+            value, _ = client.get(full_key)
+            return value
+
+        return self._execute_with_failover(_get)
+
+    def get_raw_batch(self, keys: list[str]) -> list[Optional[bytes]]:
+        """按逻辑 key 批量获取原始 bytes，返回顺序与输入一致。"""
+        if not keys:
+            return []
+
+        clean_keys = [str(key).lstrip("/") for key in keys]
+        full_keys = [f"{self.prefix}/{key}" for key in clean_keys]
+
+        def _get_one(client: Etcd3Client, full_key: str) -> Optional[bytes]:
+            value, _ = client.get(full_key)
+            return value
+
+        try:
+            client = self.connection_pool.get_connection()
+            futures = [
+                self.thread_pool.submit(_get_one, client, full_key)
+                for full_key in full_keys
+            ]
+            return [future.result() for future in futures]
+        except Exception:
+            out: list[Optional[bytes]] = []
+            for key in clean_keys:
+                try:
+                    out.append(self.get_raw(key))
+                except Exception:
+                    out.append(None)
+            return out
+
+    def put_raw(self, key: str, value: bytes, replicate: bool = True) -> None:
+        """写入原始 bytes。用于 manifest 等非固定结构 metadata。"""
+        clean_key = key.lstrip("/")
+
+        if not replicate:
+            def _put(client: Etcd3Client) -> None:
+                client.put(f"{self.prefix}/{clean_key}", value)
+
+            self._execute_with_failover(_put)
+            return
+
+        clients = self.connection_pool.get_all_connections()
+        futures = [
+            self.thread_pool.submit(
+                self._safe_put,
+                client,
+                f"{self.prefix}/{clean_key}",
+                value,
+            )
+            for client in clients
+        ]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception:
+                logger.debug("Failed to replicate raw put for %s", clean_key)
+
     def update_access_time(self, key: str, replicate: bool = True) -> None:
         """更新 last_access，并可选写回所有节点。"""
         meta = self.get_metadata(key)
