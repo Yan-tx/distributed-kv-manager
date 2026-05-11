@@ -204,12 +204,25 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._pending_write_flush_scheduled = False
         self._offset_meta_cache: dict[str, tuple[int, int, str]] = {}
         self._offset_meta_cache_lock = threading.Lock()
+        self._offset_manifest_cache: dict[
+            str, dict[str, tuple[str, Optional[int], Optional[int], str]]
+        ] = {}
+        self._offset_manifest_pending: dict[
+            str, dict[str, tuple[str, Optional[int], Optional[int], str]]
+        ] = {}
+        self._offset_manifest_lock = threading.Lock()
         try:
             self._offset_meta_cache_max = max(
                 0, int(os.getenv("DKV_OFFSET_META_CACHE_MAX", "65536"))
             )
         except Exception:
             self._offset_meta_cache_max = 65536
+        try:
+            self._offset_manifest_cache_max = max(
+                0, int(os.getenv("DKV_OFFSET_MANIFEST_CACHE_MAX", "8192"))
+            )
+        except Exception:
+            self._offset_manifest_cache_max = 8192
         self._write_reserved_tokens: dict[str, int] = {}
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
@@ -250,7 +263,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_max_bytes = 0
         self._radix_serialize_format = "safetensors"
         self._radix_offset_meta = False
+        self._offset_meta_legacy_write = False
+        self._offset_manifest_enabled = True
+        self._offset_batch_read = False
         self._v1_meta_batch_probe = False
+        self._cross_layer_batch_load = True
+        self._cross_layer_preload_raw = False
         try:
             from types import SimpleNamespace
 
@@ -382,6 +400,32 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     )
                 )
             )
+            self._cross_layer_batch_load = bool(
+                int(
+                    os.getenv(
+                        "DKV_V1_CROSS_LAYER_BATCH_LOAD",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "v1_cross_layer_batch_load",
+                            True,
+                        )
+                        else "0",
+                    )
+                )
+            )
+            self._cross_layer_preload_raw = bool(
+                int(
+                    os.getenv(
+                        "DKV_V1_CROSS_LAYER_PRELOAD_RAW",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "v1_cross_layer_preload_raw",
+                            False,
+                        )
+                        else "0",
+                    )
+                )
+            )
             try:
                 self._radix_profile = bool(
                     int(os.getenv("DKV_RADIX_PROFILE", "0"))
@@ -414,6 +458,45 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._radix_serialize_format = "safetensors"
             self._radix_offset_meta = bool(
                 self._get_kv_transfer_value("radix_offset_meta", False)
+            )
+            self._offset_meta_legacy_write = bool(
+                int(
+                    os.getenv(
+                        "DKV_OFFSET_META_LEGACY_WRITE",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "offset_meta_legacy_write",
+                            False,
+                        )
+                        else "0",
+                    )
+                )
+            )
+            self._offset_manifest_enabled = bool(
+                int(
+                    os.getenv(
+                        "DKV_V1_OFFSET_MANIFEST",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "v1_offset_manifest",
+                            True,
+                        )
+                        else "0",
+                    )
+                )
+            )
+            self._offset_batch_read = bool(
+                int(
+                    os.getenv(
+                        "DKV_V1_OFFSET_BATCH_READ",
+                        "1"
+                        if self._get_kv_transfer_value(
+                            "v1_offset_batch_read",
+                            False,
+                        )
+                        else "0",
+                    )
+                )
             )
 
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
@@ -549,7 +632,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._defer_save_commit,
             self._save_coalesce_ms,
         )
-        logger.info("[v1_engine] metadata_batch_probe=%s", self._v1_meta_batch_probe)
+        logger.info(
+            "[v1_engine] metadata_batch_probe=%s cross_layer_batch_load=%s cross_layer_preload_raw=%s offset_meta_legacy_write=%s offset_manifest=%s offset_batch_read=%s",
+            self._v1_meta_batch_probe,
+            self._cross_layer_batch_load,
+            self._cross_layer_preload_raw,
+            self._offset_meta_legacy_write,
+            self._offset_manifest_enabled,
+            self._offset_batch_read,
+        )
 
     # ---------------- Worker-side ----------------
 
@@ -609,6 +700,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
                 )
 
+            preload_future = self._submit_cross_layer_preload(req, layer_jobs)
             for layer_name, kv_cache_layer, layer_attn_metadata, stage_future in layer_jobs:
                 if self._load_executor is None or self._should_sync_layer(
                     layer_name
@@ -619,6 +711,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         req,
                         layer_attn_metadata,
                         stage_future=stage_future,
+                        preload_future=preload_future,
                     )
                     sync_layer_count += 1
                     continue
@@ -629,6 +722,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     req,
                     layer_attn_metadata,
                     stage_future,
+                    preload_future,
                 )
                 with self._futures_lock:
                     self._layer_load_futures.setdefault(layer_name, []).append(
@@ -2208,25 +2302,36 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         f.write(rec.data)
                 except Exception:
                     pass
+            fmt = "raw" if rec.rel_path.endswith(".kvbin") else "safetensors"
+            layer_name = os.path.splitext(os.path.basename(rec.rel_path))[0]
+            offset_info = None
             if ok and self._radix_offset_meta and self._v1_meta is not None:
                 try:
                     offset_info = self._v1_storage.get_record_info(rec.rel_path)
                 except Exception:
                     offset_info = None
                 if offset_info is not None:
-                    fmt = "raw" if rec.rel_path.endswith(".kvbin") else "safetensors"
-                    self._store_offset_meta(
-                        rec.rel_path,
-                        os.path.splitext(os.path.basename(rec.rel_path))[0],
-                        rec.num_tokens,
-                        offset_info[0],
-                        offset_info[1],
-                        fmt,
-                    )
+                    if self._offset_meta_legacy_write:
+                        self._store_offset_meta(
+                            rec.rel_path,
+                            layer_name,
+                            rec.num_tokens,
+                            offset_info[0],
+                            offset_info[1],
+                            fmt,
+                        )
                     self._cache_offset_meta_info(
                         rec.rel_path,
                         (int(offset_info[0]), int(offset_info[1]), fmt),
                     )
+            if ok:
+                self._record_offset_manifest_entry(
+                    rec.rel_path,
+                    layer_name,
+                    None if offset_info is None else int(offset_info[0]),
+                    len(rec.data) if offset_info is None else int(offset_info[1]),
+                    fmt,
+                )
             entry = merged.get(rec.folder_abs)
             if entry is None:
                 merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
@@ -2245,7 +2350,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if self._v1_meta is None:
             with self._pending_meta_lock:
                 self._pending_meta.clear()
+            with self._offset_manifest_lock:
+                self._offset_manifest_pending.clear()
             return
+        self._flush_offset_manifests()
         with self._pending_meta_lock:
             pending = dict(self._pending_meta)
             self._pending_meta.clear()
@@ -2260,6 +2368,343 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
             except Exception:
                 continue
+
+    @staticmethod
+    def _offset_manifest_key(folder_rel: str) -> str:
+        return f"__manifest__/{str(folder_rel).strip('/')}"
+
+    def _decode_offset_manifest(
+        self, raw: Optional[bytes]
+    ) -> dict[str, tuple[str, Optional[int], Optional[int], str]]:
+        if not raw:
+            return {}
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+        layers = obj.get("layers", {}) if isinstance(obj, dict) else {}
+        out: dict[str, tuple[str, Optional[int], Optional[int], str]] = {}
+        if not isinstance(layers, dict):
+            return out
+        for layer_name, item in layers.items():
+            if not isinstance(item, dict):
+                continue
+            rel_path = item.get("p")
+            fmt = str(item.get("f") or "safetensors")
+            if not rel_path:
+                continue
+            offset = item.get("o")
+            size = item.get("s")
+            try:
+                offset_v = None if offset is None else int(offset)
+            except Exception:
+                offset_v = None
+            try:
+                size_v = None if size is None else int(size)
+            except Exception:
+                size_v = None
+            out[str(layer_name)] = (str(rel_path), offset_v, size_v, fmt)
+        return out
+
+    def _encode_offset_manifest(
+        self, manifest: dict[str, tuple[str, Optional[int], Optional[int], str]]
+    ) -> bytes:
+        layers: dict[str, dict[str, Any]] = {}
+        for layer_name, (rel_path, offset, size, fmt) in manifest.items():
+            item: dict[str, Any] = {"p": rel_path, "f": fmt}
+            if offset is not None and size is not None:
+                item["o"] = int(offset)
+                item["s"] = int(size)
+            layers[layer_name] = item
+        return json.dumps(
+            {"v": 1, "layers": layers},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+
+    def _cache_offset_manifest(
+        self,
+        folder_rel: str,
+        manifest: dict[str, tuple[str, Optional[int], Optional[int], str]],
+    ) -> None:
+        if self._offset_manifest_cache_max <= 0:
+            return
+        with self._offset_manifest_lock:
+            if len(self._offset_manifest_cache) >= self._offset_manifest_cache_max:
+                self._offset_manifest_cache.clear()
+            self._offset_manifest_cache[folder_rel] = dict(manifest)
+
+    def _get_offset_manifest(
+        self, folder_rel: str
+    ) -> dict[str, tuple[str, Optional[int], Optional[int], str]]:
+        if (
+            not self._radix_offset_meta
+            or not self._offset_manifest_enabled
+            or self._v1_meta is None
+        ):
+            return {}
+        folder_rel = str(folder_rel).strip("/")
+        with self._offset_manifest_lock:
+            cached = self._offset_manifest_cache.get(folder_rel)
+            if cached is not None:
+                return dict(cached)
+        try:
+            raw = self._v1_meta.get_raw(self._offset_manifest_key(folder_rel))
+        except Exception:
+            raw = None
+        manifest = self._decode_offset_manifest(raw)
+        if manifest:
+            self._cache_offset_manifest(folder_rel, manifest)
+        return manifest
+
+    def _prefetch_offset_manifests(self, folder_rels: list[str]) -> None:
+        if (
+            not self._radix_offset_meta
+            or not self._offset_manifest_enabled
+            or self._v1_meta is None
+            or not folder_rels
+        ):
+            return
+        unique: list[str] = []
+        seen: set[str] = set()
+        for folder_rel in folder_rels:
+            rel = str(folder_rel).strip("/")
+            if not rel or rel in seen:
+                continue
+            with self._offset_manifest_lock:
+                if rel in self._offset_manifest_cache:
+                    seen.add(rel)
+                    continue
+            seen.add(rel)
+            unique.append(rel)
+        if not unique:
+            return
+        keys = [self._offset_manifest_key(rel) for rel in unique]
+        try:
+            raw_list = self._v1_meta.get_raw_batch(keys)
+        except Exception:
+            raw_list = []
+        if len(raw_list) != len(unique):
+            raw_list = [None] * len(unique)
+        for rel, raw in zip(unique, raw_list):
+            manifest = self._decode_offset_manifest(raw)
+            if manifest:
+                self._cache_offset_manifest(rel, manifest)
+
+    def _record_offset_manifest_entry(
+        self,
+        rel_path: str,
+        layer_name: str,
+        offset: Optional[int],
+        size: Optional[int],
+        fmt: str,
+    ) -> None:
+        if (
+            not self._radix_offset_meta
+            or not self._offset_manifest_enabled
+            or self._v1_meta is None
+        ):
+            return
+        folder_rel = os.path.dirname(str(rel_path)).strip("/")
+        if not folder_rel or not layer_name:
+            return
+        entry = (
+            str(rel_path),
+            None if offset is None else int(offset),
+            None if size is None else int(size),
+            str(fmt or "safetensors"),
+        )
+        with self._offset_manifest_lock:
+            self._offset_manifest_pending.setdefault(folder_rel, {})[
+                str(layer_name)
+            ] = entry
+            cached = self._offset_manifest_cache.setdefault(folder_rel, {})
+            cached[str(layer_name)] = entry
+
+    def _flush_offset_manifests(self) -> None:
+        if (
+            not self._radix_offset_meta
+            or not self._offset_manifest_enabled
+            or self._v1_meta is None
+        ):
+            with self._offset_manifest_lock:
+                self._offset_manifest_pending.clear()
+            return
+        with self._offset_manifest_lock:
+            pending = {
+                folder_rel: dict(entries)
+                for folder_rel, entries in self._offset_manifest_pending.items()
+            }
+            self._offset_manifest_pending.clear()
+        for folder_rel, entries in pending.items():
+            try:
+                manifest = self._get_offset_manifest(folder_rel)
+                manifest.update(entries)
+                self._v1_meta.put_raw(
+                    self._offset_manifest_key(folder_rel),
+                    self._encode_offset_manifest(manifest),
+                )
+                self._cache_offset_manifest(folder_rel, manifest)
+            except Exception:
+                with self._offset_manifest_lock:
+                    self._offset_manifest_pending.setdefault(folder_rel, {}).update(
+                        entries
+                    )
+
+    def _submit_cross_layer_preload(
+        self,
+        req: _ReqMeta,
+        layer_jobs: list[tuple[str, torch.Tensor, Any, Optional[Any]]],
+    ) -> Optional[Any]:
+        if (
+            not self._cross_layer_batch_load
+            or not self._radix_request_batch_io
+            or not self._radix_chunked_storage
+            or not self._radix_enable
+            or req.is_store
+            or not req.radix_chunk_ranges
+            or self._v1_storage is None
+        ):
+            return None
+        valid_ranges = [
+            (start, end, hash_hex)
+            for start, end, hash_hex in req.radix_chunk_ranges
+            if end > start
+        ]
+        if not valid_ranges or not layer_jobs:
+            return None
+        try:
+            self._prefetch_offset_manifests(
+                [hash_hex for _start, _end, hash_hex in valid_ranges]
+            )
+        except Exception:
+            pass
+        if not self._cross_layer_preload_raw:
+            return None
+        layer_names = [layer_name for layer_name, _kv, _attn, _stage in layer_jobs]
+        executor = self._stage_executor or self._load_executor
+        if executor is None:
+            return None
+        try:
+            return executor.submit(
+                self._preload_cross_layer_raw_chunks,
+                req.req_id,
+                layer_names,
+                valid_ranges,
+            )
+        except Exception:
+            return None
+
+    def _preload_cross_layer_raw_chunks(
+        self,
+        req_id: str,
+        layer_names: list[str],
+        valid_ranges: list[tuple[int, int, str]],
+    ) -> dict[tuple[str, int, int, str], tuple[bytes, str]]:
+        trace_start = time.perf_counter()
+        out: dict[tuple[str, int, int, str], tuple[bytes, str]] = {}
+        if self._v1_storage is None:
+            return out
+
+        self._prefetch_offset_manifests([hash_hex for _s, _e, hash_hex in valid_ranges])
+        offset_specs: list[tuple[str, int, int]] = []
+        offset_keys: list[tuple[str, int, int, str, str]] = []
+        direct_paths: list[str] = []
+        direct_keys: list[tuple[str, int, int, str, str]] = []
+        seen_offset: set[tuple[str, int, int]] = set()
+        seen_direct: set[str] = set()
+
+        for layer_name in layer_names:
+            for start, end, hash_hex in valid_ranges:
+                for rel_path, fmt, offset_info in self._get_kv_load_candidates(
+                    hash_hex, layer_name
+                ):
+                    key = (layer_name, start, end, hash_hex, fmt)
+                    if offset_info is not None:
+                        spec = (rel_path, int(offset_info[0]), int(offset_info[1]))
+                        if spec in seen_offset:
+                            continue
+                        seen_offset.add(spec)
+                        offset_specs.append(spec)
+                        offset_keys.append(key)
+                    else:
+                        if rel_path in seen_direct:
+                            continue
+                        seen_direct.add(rel_path)
+                        direct_paths.append(rel_path)
+                        direct_keys.append(key)
+
+        offset_ms = 0.0
+        direct_ms = 0.0
+        offset_hits = 0
+        direct_hits = 0
+        if offset_specs:
+            raw_list = None
+            batch_fn = (
+                getattr(self._v1_storage, "download_by_offset_batch", None)
+                if self._offset_batch_read
+                else None
+            )
+            offset_start = time.perf_counter()
+            if callable(batch_fn):
+                try:
+                    raw_list = batch_fn(offset_specs)
+                except Exception:
+                    raw_list = None
+            if raw_list is None or len(raw_list) != len(offset_specs):
+                raw_list = []
+                for rel_path, offset, size in offset_specs:
+                    try:
+                        raw_list.append(
+                            self._v1_storage.download_by_offset(rel_path, offset, size)
+                        )
+                    except Exception:
+                        raw_list.append(None)
+            offset_ms = (time.perf_counter() - offset_start) * 1000.0
+            for (layer_name, start, end, hash_hex, fmt), raw in zip(
+                offset_keys, raw_list
+            ):
+                if raw is None:
+                    continue
+                out[(layer_name, start, end, hash_hex)] = (raw, fmt)
+                offset_hits += 1
+
+        if direct_paths:
+            direct_start = time.perf_counter()
+            try:
+                raw_list = self._v1_storage.download_batch(direct_paths)
+            except Exception:
+                raw_list = None
+            if raw_list is None or len(raw_list) != len(direct_paths):
+                raw_list = []
+                for path in direct_paths:
+                    try:
+                        raw_list.append(self._v1_storage.download(path))
+                    except Exception:
+                        raw_list.append(None)
+            direct_ms = (time.perf_counter() - direct_start) * 1000.0
+            for (layer_name, start, end, hash_hex, fmt), raw in zip(
+                direct_keys, raw_list
+            ):
+                if raw is None:
+                    continue
+                out[(layer_name, start, end, hash_hex)] = (raw, fmt)
+                direct_hits += 1
+
+        _ttft_log(
+            "cross_layer_preload",
+            req=req_id,
+            layers=len(layer_names),
+            chunks=len(valid_ranges),
+            offset_specs=len(offset_specs),
+            direct_paths=len(direct_paths),
+            offset_hits=offset_hits,
+            direct_hits=direct_hits,
+            offset_ms=f"{offset_ms:.3f}",
+            direct_ms=f"{direct_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        return out
 
     def _load_layer_kv(
         self,
@@ -2529,6 +2974,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         req: _ReqMeta,
         attn_metadata: Any,
         stage_future: Optional[Any] = None,
+        preload_future: Optional[Any] = None,
     ) -> None:
         trace_start = time.perf_counter()
         stage_wait_ms = 0.0
@@ -2559,25 +3005,120 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             batch_meta_ms = 0.0
             batch_download_ms = 0.0
             batch_deser_ms = 0.0
+            preload_wait_ms = 0.0
+            preload_hits = 0
+            if preload_future is not None:
+                preload_wait_start = time.perf_counter()
+                try:
+                    preloaded = preload_future.result()
+                except Exception:
+                    preloaded = {}
+                preload_wait_ms = (time.perf_counter() - preload_wait_start) * 1000.0
+                if isinstance(preloaded, dict):
+                    for start, end, hash_hex in valid_ranges:
+                        item = preloaded.get((layer_name, start, end, hash_hex))
+                        if item is None:
+                            continue
+                        raw, fmt = item
+                        try:
+                            deser_start = time.perf_counter()
+                            kv_raw = self._deserialize_kv(raw, fmt)
+                            batch_deser_ms += (
+                                time.perf_counter() - deser_start
+                            ) * 1000.0
+                        except Exception:
+                            kv_raw = None
+                        if kv_raw is None:
+                            continue
+                        loaded_by_range[(start, end, hash_hex)] = (
+                            self._finalize_loaded_kv(
+                                kv_raw,
+                                kv_cache_layer,
+                                expected_tokens=end - start,
+                            )
+                        )
+                        preload_hits += 1
             if self._radix_request_batch_io and self._v1_storage is not None:
-                download_specs: list[tuple[int, int, str, str, str]] = []
+                direct_specs: list[tuple[int, int, str, str, str]] = []
+                offset_specs: list[tuple[str, int, int]] = []
+                offset_keys: list[tuple[int, int, str, str, str]] = []
                 batch_meta_start = time.perf_counter()
                 for start, end, hash_hex in valid_ranges:
-                    for rel_path, fmt, _offset_info in self._get_kv_load_candidates(
+                    if (start, end, hash_hex) in loaded_by_range:
+                        continue
+                    for rel_path, fmt, offset_info in self._get_kv_load_candidates(
                         hash_hex, layer_name
                     ):
-                        download_specs.append((start, end, hash_hex, rel_path, fmt))
+                        if self._offset_batch_read and offset_info is not None:
+                            offset_specs.append(
+                                (rel_path, int(offset_info[0]), int(offset_info[1]))
+                            )
+                            offset_keys.append(
+                                (start, end, hash_hex, rel_path, offset_info[2] or fmt)
+                            )
+                        else:
+                            direct_specs.append((start, end, hash_hex, rel_path, fmt))
                 batch_meta_ms = (time.perf_counter() - batch_meta_start) * 1000.0
-                rel_paths = [spec[3] for spec in download_specs]
-                try:
-                    batch_start = time.perf_counter()
-                    raw_list = self._v1_storage.download_batch(rel_paths)
-                    batch_download_ms = (time.perf_counter() - batch_start) * 1000.0
-                except Exception:
+
+                if offset_specs:
+                    offset_start = time.perf_counter()
                     raw_list = None
-                if raw_list is not None and len(raw_list) == len(download_specs):
+                    batch_fn = getattr(self._v1_storage, "download_by_offset_batch", None)
+                    if callable(batch_fn):
+                        try:
+                            raw_list = batch_fn(offset_specs)
+                        except Exception:
+                            raw_list = None
+                    if raw_list is None or len(raw_list) != len(offset_specs):
+                        raw_list = []
+                        for rel_path, offset, size in offset_specs:
+                            try:
+                                raw_list.append(
+                                    self._v1_storage.download_by_offset(
+                                        rel_path, offset, size
+                                    )
+                                )
+                            except Exception:
+                                raw_list.append(None)
+                    batch_download_ms += (time.perf_counter() - offset_start) * 1000.0
+                    for key_spec, raw in zip(offset_keys, raw_list):
+                        start, end, hash_hex, rel_path, fmt = key_spec
+                        if raw is None:
+                            direct_specs.append((start, end, hash_hex, rel_path, fmt))
+                            continue
+                        key = (start, end, hash_hex)
+                        if key in loaded_by_range:
+                            continue
+                        try:
+                            deser_start = time.perf_counter()
+                            kv_raw = self._deserialize_kv(raw, fmt)
+                            batch_deser_ms += (
+                                time.perf_counter() - deser_start
+                            ) * 1000.0
+                        except Exception:
+                            continue
+                        if kv_raw is None:
+                            continue
+                        loaded_by_range[key] = self._finalize_loaded_kv(
+                            kv_raw,
+                            kv_cache_layer,
+                            expected_tokens=end - start,
+                        )
+
+                rel_paths = [spec[3] for spec in direct_specs]
+                raw_list = None
+                if rel_paths:
+                    try:
+                        batch_start = time.perf_counter()
+                        raw_list = self._v1_storage.download_batch(rel_paths)
+                        batch_download_ms += (
+                            time.perf_counter() - batch_start
+                        ) * 1000.0
+                    except Exception:
+                        raw_list = None
+                if raw_list is not None and len(raw_list) == len(direct_specs):
                     for (start, end, hash_hex, _rel_path, fmt), raw in zip(
-                        download_specs, raw_list
+                        direct_specs, raw_list
                     ):
                         if raw is None:
                             continue
@@ -2620,6 +3161,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         batch_meta_ms=f"{batch_meta_ms:.3f}",
                         batch_download_ms=f"{batch_download_ms:.3f}",
                         batch_deser_ms=f"{batch_deser_ms:.3f}",
+                        preload_wait_ms=f"{preload_wait_ms:.3f}",
+                        preload_hits=preload_hits,
                         elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
                     )
                     return
@@ -2645,6 +3188,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 batch_meta_ms=f"{batch_meta_ms:.3f}",
                 batch_download_ms=f"{batch_download_ms:.3f}",
                 batch_deser_ms=f"{batch_deser_ms:.3f}",
+                preload_wait_ms=f"{preload_wait_ms:.3f}",
+                preload_hits=preload_hits,
                 inject_ms=f"{inject_ms:.3f}",
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
             )
@@ -2982,24 +3527,33 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok,
             )
             if ok:
+                offset_info = None
                 if self._radix_offset_meta and self._v1_meta is not None:
                     try:
                         offset_info = self._v1_storage.get_record_info(task.rel_path)
                     except Exception:
                         offset_info = None
                     if offset_info is not None:
-                        self._store_offset_meta(
-                            task.rel_path,
-                            task.layer_name,
-                            task.num_tokens,
-                            offset_info[0],
-                            offset_info[1],
-                            task.fmt,
-                        )
+                        if self._offset_meta_legacy_write:
+                            self._store_offset_meta(
+                                task.rel_path,
+                                task.layer_name,
+                                task.num_tokens,
+                                offset_info[0],
+                                offset_info[1],
+                                task.fmt,
+                            )
                         self._cache_offset_meta_info(
                             task.rel_path,
                             (int(offset_info[0]), int(offset_info[1]), task.fmt),
                         )
+                self._record_offset_manifest_entry(
+                    task.rel_path,
+                    task.layer_name,
+                    None if offset_info is None else int(offset_info[0]),
+                    len(task.data) if offset_info is None else int(offset_info[1]),
+                    task.fmt,
+                )
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
                 continue
             self._release_write_progress(task.rel_path, task.num_tokens)
@@ -3105,14 +3659,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             offset_info = None
                     if offset_info is not None:
                         ok = True
-                        self._store_offset_meta(
-                            rel_path,
-                            layer_name,
-                            num_tokens,
-                            offset_info[0],
-                            offset_info[1],
-                            fmt,
-                        )
+                        if self._offset_meta_legacy_write:
+                            self._store_offset_meta(
+                                rel_path,
+                                layer_name,
+                                num_tokens,
+                                offset_info[0],
+                                offset_info[1],
+                                fmt,
+                            )
                         self._cache_offset_meta_info(
                             rel_path,
                             (int(offset_info[0]), int(offset_info[1]), fmt),
@@ -3123,6 +3678,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     ok = False
                 prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
                 file_size = len(data) if data is not None else 0
+                if ok:
+                    self._record_offset_manifest_entry(
+                        rel_path,
+                        layer_name,
+                        None if offset_info is None else int(offset_info[0]),
+                        file_size if offset_info is None else int(offset_info[1]),
+                        fmt,
+                    )
                 self._update_pending_meta(folder_abs, num_tokens, file_size, ok)
 
                 if not ok:
@@ -3324,6 +3887,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         candidates = self._get_kv_rel_paths(folder_rel, layer_name)
         if not self._radix_offset_meta or self._v1_meta is None:
             return [(rel_path, fmt, None) for rel_path, fmt in candidates]
+        manifest = self._get_offset_manifest(folder_rel)
+        entry = manifest.get(layer_name)
+        if entry is not None:
+            rel_path, offset, size, fmt = entry
+            info = (
+                (int(offset), int(size), fmt)
+                if offset is not None and size is not None and int(size) > 0
+                else None
+            )
+            return [(rel_path, fmt, info)]
         existing: list[tuple[str, str, Optional[tuple[int, int, str]]]] = []
         for rel_path, fmt in candidates:
             info, _meta_ms, _cache_hit = self._get_offset_meta_info(rel_path)
