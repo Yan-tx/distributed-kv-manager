@@ -21,6 +21,7 @@
     "remote_dir": "/kvcache_v1/remote",
     "remote_backend_type": "local",
     "layer_split_front": 0,
+    "layer_stage_remote_to_local": false,
     "extra_config": {
       "min_store_tokens": 1
     },
@@ -40,7 +41,7 @@
     "radix_serialize_format": "raw",
     "radix_offset_meta": true,
     "radix_request_batch_io": true,
-    "radix_store_every_n_chunks": 4,
+    "radix_store_every_n_chunks": 8,
     "radix_chunk_punct_token_ids": {
       "sentence_end_file": "configs/radix_sentence_end_token_ids.json",
       "clause_file": "configs/radix_clause_token_ids.json",
