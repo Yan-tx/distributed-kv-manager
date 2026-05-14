@@ -263,6 +263,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_buffered_max_bytes = 0
         self._radix_serialize_format = "safetensors"
         self._radix_offset_meta = False
+        self._pinned_cpu_save = False
         self._offset_meta_legacy_write = False
         self._offset_manifest_enabled = True
         self._offset_batch_read = False
@@ -459,6 +460,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._radix_offset_meta = bool(
                 self._get_kv_transfer_value("radix_offset_meta", False)
             )
+            self._pinned_cpu_save = bool(
+                self._get_kv_transfer_value("v1_pinned_cpu_save", False)
+            )
             self._offset_meta_legacy_write = bool(
                 int(
                     os.getenv(
@@ -633,10 +637,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._save_coalesce_ms,
         )
         logger.info(
-            "[v1_engine] metadata_batch_probe=%s cross_layer_batch_load=%s cross_layer_preload_raw=%s offset_meta_legacy_write=%s offset_manifest=%s offset_batch_read=%s",
+            "[v1_engine] metadata_batch_probe=%s cross_layer_batch_load=%s cross_layer_preload_raw=%s pinned_cpu_save=%s offset_meta_legacy_write=%s offset_manifest=%s offset_batch_read=%s",
             self._v1_meta_batch_probe,
             self._cross_layer_batch_load,
             self._cross_layer_preload_raw,
+            self._pinned_cpu_save,
             self._offset_meta_legacy_write,
             self._offset_manifest_enabled,
             self._offset_batch_read,
@@ -3420,6 +3425,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_slot_mapping,
             plan.attn_metadata,
         )
+        if self._pinned_cpu_save:
+            kv_cache = self._copy_to_pinned_cpu(kv_cache)
         fmt = plan.fmt
         data = self._serialize_kv(kv_cache, fmt)
         rel_path = plan.rel_path
@@ -3446,6 +3453,29 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             token_ids=req.token_ids,
             mm_hashes=req.mm_hashes,
         )
+
+    def _copy_to_pinned_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
+        if not tensor.is_cuda:
+            return tensor
+        try:
+            cpu = torch.empty(
+                tuple(tensor.shape),
+                dtype=tensor.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            device = tensor.device
+            current_stream = torch.cuda.current_stream(device)
+            stream = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(stream):
+                stream.wait_stream(current_stream)
+                cpu.copy_(tensor.detach(), non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(stream)
+            event.synchronize()
+            return cpu
+        except Exception:
+            return tensor
 
     def _build_layer_write_tasks_from_plans(
         self, plans: list[_LayerWritePlan]
