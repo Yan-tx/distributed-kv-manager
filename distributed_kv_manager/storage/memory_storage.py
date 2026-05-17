@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from typing import Optional, Tuple
 
 import torch
@@ -29,7 +30,7 @@ class MemoryStorage(AbstractStorage):
         )
         if self._capacity_bytes is not None and self._capacity_bytes <= 0:
             self._capacity_bytes = None
-        self._data: dict[str, bytes] = {}
+        self._data: "OrderedDict[str, bytes]" = OrderedDict()
         self._total_bytes = 0
         self._lock = threading.RLock()
         logger.info(
@@ -44,23 +45,55 @@ class MemoryStorage(AbstractStorage):
         value = bytes(data)
         size = len(value)
         with self._lock:
-            old = self._data.get(key)
-            old_size = len(old) if old is not None else 0
-            next_total = self._total_bytes - old_size + size
+            if self._capacity_bytes is not None and size > self._capacity_bytes:
+                logger.warning(
+                    "MemoryStorage object too large for %s: size=%d capacity=%d",
+                    key,
+                    size,
+                    self._capacity_bytes,
+                )
+                return False
+
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old)
+
+            next_total = self._total_bytes + size
             if (
                 self._capacity_bytes is not None
                 and next_total > self._capacity_bytes
             ):
-                logger.warning(
-                    "MemoryStorage capacity exceeded for %s: next=%d capacity=%d",
-                    key,
-                    next_total,
-                    self._capacity_bytes,
-                )
-                return False
+                self._evict_lru_until_fits(size)
+
             self._data[key] = value
-            self._total_bytes = next_total
+            self._data.move_to_end(key)
+            self._total_bytes += size
         return True
+
+    def _evict_lru_until_fits(self, incoming_size: int) -> None:
+        if self._capacity_bytes is None:
+            return
+        evicted = 0
+        while (
+            self._total_bytes + incoming_size > self._capacity_bytes
+            and self._data
+        ):
+            _old_key, old_data = self._data.popitem(last=False)
+            self._total_bytes -= len(old_data)
+            evicted += 1
+        if evicted:
+            logger.debug(
+                "MemoryStorage evicted %d LRU entries, size=%d capacity=%d",
+                evicted,
+                self._total_bytes,
+                self._capacity_bytes,
+            )
+
+    def _get_locked(self, key: str) -> Optional[bytes]:
+        data = self._data.get(key)
+        if data is not None:
+            self._data.move_to_end(key)
+        return data
 
     def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
         return [self.upload(file_path, data) for file_path, data in items]
@@ -68,7 +101,7 @@ class MemoryStorage(AbstractStorage):
     def download(self, file_path: str) -> Optional[bytes]:
         key = str(file_path)
         with self._lock:
-            data = self._data.get(key)
+            data = self._get_locked(key)
         if data is None:
             return None
         return bytes(data)

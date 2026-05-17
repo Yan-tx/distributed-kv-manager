@@ -141,7 +141,7 @@ python scripts/clear_kv_store.py --yes
 - `remote_backend_type`：`local`、`memory`、`crail`、`idfs`、`noop` 或点式类路径
 - `remote_backend_class`：完整类路径，优先级高于 `remote_backend_type`
 - `directory_layout`：`flat` 或哈希桶目录布局（`hash`、`hash2`、`hash_bucket`）
-- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`：`memory` 存储的可选硬容量限制，超过限制时 upload 返回失败
+- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`：`memory` 存储的可选容量限制，空间不足时按 key 级 LRU 淘汰旧数据，单条对象大于容量时 upload 返回失败
 
 ### 缓存包装
 
@@ -289,7 +289,7 @@ python scripts/clear_kv_store.py --yes
 
 ### `MemoryStorage`
 
-进程内 DRAM 后端。它把 payload bytes 保存在 Python 进程内存中，不持久化到 SSD 或远端；服务进程退出后数据会丢失。纯内存后端使用 `storage_type = "memory"`，如果只想把分层/复合存储的远端层放到进程内 DRAM，可使用 `remote_backend_type = "memory"`。
+进程内 DRAM 后端。它把 payload bytes 保存在 Python 进程内存中，不持久化到 SSD 或远端；服务进程退出后数据会丢失。纯内存后端使用 `storage_type = "memory"`，如果只想把分层/复合存储的远端层放到进程内 DRAM，可使用 `remote_backend_type = "memory"`。配置容量后，清理策略是按 key 级 LRU 淘汰。
 
 ### `CrailStorage`
 

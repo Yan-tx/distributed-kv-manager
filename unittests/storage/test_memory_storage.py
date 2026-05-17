@@ -36,12 +36,24 @@ class MemoryStorageTests(unittest.TestCase):
         self.assertEqual(storage.download_batch(["a", "missing", "b"]), [b"1", None, b"22"])
         self.assertEqual(storage.stats()["total_bytes"], 3)
 
-    def test_capacity_limit_refuses_new_upload(self):
+    def test_capacity_limit_evicts_lru_entries(self):
         storage = MemoryStorage(capacity_bytes=3)
 
-        self.assertTrue(storage.upload("a", b"12"))
-        self.assertFalse(storage.upload("b", b"34"))
+        self.assertTrue(storage.upload("a", b"1"))
+        self.assertTrue(storage.upload("b", b"2"))
+        self.assertEqual(storage.download("a"), b"1")
+        self.assertTrue(storage.upload("c", b"33"))
+
+        self.assertTrue(storage.exists("a"))
         self.assertFalse(storage.exists("b"))
+        self.assertTrue(storage.exists("c"))
+        self.assertEqual(storage.stats()["total_bytes"], 3)
+
+    def test_capacity_limit_refuses_single_object_larger_than_capacity(self):
+        storage = MemoryStorage(capacity_bytes=3)
+
+        self.assertFalse(storage.upload("oversized", b"1234"))
+        self.assertFalse(storage.exists("oversized"))
         self.assertTrue(storage.upload("a", b"123"))
         self.assertEqual(storage.download("a"), b"123")
 
@@ -72,7 +84,9 @@ class MemoryStorageTests(unittest.TestCase):
 
         self.assertIsInstance(storage, MemoryStorage)
         self.assertTrue(storage.upload("x", b"12345678"))
-        self.assertFalse(storage.upload("y", b"1"))
+        self.assertTrue(storage.upload("y", b"1"))
+        self.assertFalse(storage.exists("x"))
+        self.assertTrue(storage.exists("y"))
 
     def test_create_v1_storage_wraps_memory_storage_and_batches(self):
         cfg = SimpleNamespace(

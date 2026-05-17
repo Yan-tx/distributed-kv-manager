@@ -141,7 +141,7 @@ Most settings live under `kv_transfer_config`.
 - `remote_backend_type`: `local`, `memory`, `crail`, `idfs`, `noop`, or a dotted class path
 - `remote_backend_class`: fully qualified class path, higher priority than `remote_backend_type`
 - `directory_layout`: `flat` or hash-bucket layout (`hash`, `hash2`, `hash_bucket`)
-- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`: optional hard capacity for `memory` storage; uploads fail when the limit would be exceeded
+- `memory_storage_capacity_bytes` / `memory_storage_capacity_gb`: optional capacity for `memory` storage; older LRU entries are evicted when needed, while a single object larger than the capacity is rejected
 
 ### Cache Wrappers
 
@@ -289,7 +289,7 @@ Reference filesystem backend. Good for development, local benchmarks, and as the
 
 ### `MemoryStorage`
 
-Process-local DRAM backend. It keeps payload bytes in Python process memory and does not persist to SSD or remote storage. Data is lost when the serving process exits. Use `storage_type = "memory"` for a pure in-memory backend, or `remote_backend_type = "memory"` when a layered/composite remote tier should be in-process DRAM.
+Process-local DRAM backend. It keeps payload bytes in Python process memory and does not persist to SSD or remote storage. Data is lost when the serving process exits. Use `storage_type = "memory"` for a pure in-memory backend, or `remote_backend_type = "memory"` when a layered/composite remote tier should be in-process DRAM. When a capacity is configured, cleanup uses per-key LRU eviction.
 
 ### `CrailStorage`
 
