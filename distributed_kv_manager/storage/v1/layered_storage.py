@@ -53,6 +53,7 @@ class V1LayeredStorage(AbstractStorage):
         layer_split_front: Optional[int] = None,
         stage_remote_to_local: bool = False,
         remote_write_metrics_log: bool = False,
+        async_local_write: bool = True,
     ) -> None:
         self._local = local_tier
         self._remote = remote_tier
@@ -64,6 +65,7 @@ class V1LayeredStorage(AbstractStorage):
         self._remote_write_metrics_log = self._resolve_remote_write_metrics_log(
             remote_write_metrics_log
         )
+        self._async_local_write = bool(async_local_write)
         async_stage_workers = self._resolve_async_stage_workers()
         self._async_stage_executor: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(
@@ -74,7 +76,7 @@ class V1LayeredStorage(AbstractStorage):
             else None
         )
         self._async_stage_lock = threading.Lock()
-        self._async_stage_futures: set[Future[bool]] = set()
+        self._async_stage_futures: set[Future] = set()
         self._async_stage_max_pending = self._resolve_async_stage_max_pending()
 
     # -------- helpers --------
@@ -187,6 +189,11 @@ class V1LayeredStorage(AbstractStorage):
         )
         return ok
 
+    def _local_stage_upload_batch_task(
+        self, items: list[tuple[str, bytes]]
+    ) -> list[bool]:
+        return self._upload_items_to_backend(self._local, items)
+
     def _submit_async_local_stage(self, file_path: str, data: bytes) -> str:
         executor = self._async_stage_executor
         if executor is None:
@@ -215,6 +222,71 @@ class V1LayeredStorage(AbstractStorage):
         future.add_done_callback(_cleanup)
         return "submitted"
 
+    def _submit_async_local_stage_batch(
+        self, items: list[tuple[str, bytes]]
+    ) -> str:
+        if not items:
+            return "empty"
+        executor = self._async_stage_executor
+        if executor is None:
+            return "disabled"
+        with self._async_stage_lock:
+            self._drop_done_stage_futures_locked()
+            if (
+                self._async_stage_max_pending > 0
+                and len(self._async_stage_futures) >= self._async_stage_max_pending
+            ):
+                return "skipped_pending_full"
+            future = executor.submit(self._local_stage_upload_batch_task, list(items))
+            self._async_stage_futures.add(future)
+
+        def _cleanup(done_future: Future) -> None:
+            with self._async_stage_lock:
+                self._async_stage_futures.discard(done_future)
+
+        future.add_done_callback(_cleanup)
+        return "submitted"
+
+    @staticmethod
+    def _upload_items_to_backend(
+        backend: AbstractStorage,
+        items: list[tuple[str, bytes]],
+        *,
+        executor: Optional[ThreadPoolExecutor] = None,
+    ) -> list[bool]:
+        if not items:
+            return []
+
+        batch_fn = getattr(backend, "upload_batch", None)
+        if callable(batch_fn):
+            try:
+                results = batch_fn(items)
+            except Exception:
+                results = None
+            if results is not None and len(results) == len(items):
+                return [bool(item) for item in results]
+
+        if executor is None or len(items) == 1:
+            out: list[bool] = []
+            for path, data in items:
+                try:
+                    out.append(bool(backend.upload(path, data)))
+                except Exception:
+                    out.append(False)
+            return out
+
+        futures = [
+            executor.submit(backend.upload, path, data)
+            for path, data in items
+        ]
+        out = []
+        for future in futures:
+            try:
+                out.append(bool(future.result()))
+            except Exception:
+                out.append(False)
+        return out
+
     # -------- AbstractStorage 接口 --------
 
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
@@ -234,10 +306,19 @@ class V1LayeredStorage(AbstractStorage):
         )
 
         local_ok = True
-        if use_local:
+        local_mode = "none"
+        if use_local and self._async_local_write:
+            local_start = time.perf_counter()
+            local_mode = self._submit_async_local_stage(file_path, data)
+            if local_mode == "disabled":
+                local_mode = "sync"
+                local_ok = self._local.upload(file_path, data)
+            local_elapsed_ms = (time.perf_counter() - local_start) * 1000.0
+        elif use_local:
             local_start = time.perf_counter()
             local_ok = self._local.upload(file_path, data)
             local_elapsed_ms = (time.perf_counter() - local_start) * 1000.0
+            local_mode = "sync"
         else:
             local_elapsed_ms = 0.0
 
@@ -255,11 +336,99 @@ class V1LayeredStorage(AbstractStorage):
             use_local=use_local,
             remote_ok=remote_ok,
             local_ok=local_ok,
+            local_mode=local_mode,
             remote_ms=f"{remote_elapsed_ms:.3f}",
             local_ms=f"{local_elapsed_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
         )
         return bool(remote_ok and local_ok)
+
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
+        """Batch upload through the layered stack.
+
+        The remote tier receives the full batch first. Front-layer objects are
+        then mirrored to the local tier, using local batch support or the
+        existing stage executor to avoid a single slow local loop.
+        """
+        trace_start = time.perf_counter()
+        if not items:
+            return []
+
+        use_local_mask = [self._should_use_local(path) for path, _data in items]
+
+        remote_start = time.perf_counter()
+        remote_results = self._upload_items_to_backend(self._remote, items)
+        remote_ms = (time.perf_counter() - remote_start) * 1000.0
+        if len(remote_results) != len(items):
+            remote_results = [False] * len(items)
+
+        if self._remote_write_metrics_log:
+            per_item_remote_ms = remote_ms / max(1, len(items))
+            for (path, data), remote_ok, use_local in zip(
+                items, remote_results, use_local_mask
+            ):
+                self._log_remote_write(
+                    file_path=path,
+                    size_bytes=len(data),
+                    elapsed_ms=per_item_remote_ms,
+                    ok=bool(remote_ok),
+                    use_local=bool(use_local),
+                )
+
+        local_results_by_idx: dict[int, bool] = {}
+        local_ms = 0.0
+        local_mode = "none"
+        local_items_with_idx = [
+            (idx, item)
+            for idx, item in enumerate(items)
+            if use_local_mask[idx]
+        ]
+        if local_items_with_idx:
+            local_start = time.perf_counter()
+            local_items = [item for _idx, item in local_items_with_idx]
+            if self._async_local_write:
+                local_mode = self._submit_async_local_stage_batch(local_items)
+                if local_mode == "disabled":
+                    local_mode = "sync"
+                    local_results = self._upload_items_to_backend(
+                        self._local,
+                        local_items,
+                    )
+                else:
+                    local_results = [True] * len(local_items)
+            else:
+                local_mode = "sync"
+                local_results = self._upload_items_to_backend(
+                    self._local,
+                    local_items,
+                    executor=self._async_stage_executor,
+                )
+            local_ms = (time.perf_counter() - local_start) * 1000.0
+            if len(local_results) != len(local_items):
+                local_results = [False] * len(local_items)
+            local_results_by_idx = {
+                idx: bool(ok)
+                for (idx, _item), ok in zip(local_items_with_idx, local_results)
+            }
+
+        results: list[bool] = []
+        for idx, remote_ok in enumerate(remote_results):
+            local_ok = local_results_by_idx.get(idx, True)
+            results.append(bool(remote_ok and local_ok))
+
+        _ttft_log(
+            "v1_layered_upload_batch",
+            paths=len(items),
+            local_paths=len(local_items_with_idx),
+            remote_ok=sum(1 for ok in remote_results if ok),
+            local_ok=sum(1 for ok in local_results_by_idx.values() if ok),
+            failed=sum(1 for ok in results if not ok),
+            local_mode=local_mode,
+            remote_ms=f"{remote_ms:.3f}",
+            local_ms=f"{local_ms:.3f}",
+            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+        )
+        return results
 
     def upload_with_info(
         self, file_path: str, data: bytes
@@ -283,9 +452,19 @@ class V1LayeredStorage(AbstractStorage):
 
         local_ok = True
         local_ms = 0.0
+        local_mode = "none"
         if use_local:
             local_start = time.perf_counter()
-            local_ok = bool(self._local.upload(file_path, data))
+            if self._async_local_write:
+                local_mode = self._submit_async_local_stage(file_path, data)
+                if local_mode == "disabled":
+                    local_mode = "sync"
+                    local_ok = bool(self._local.upload(file_path, data))
+                else:
+                    local_ok = True
+            else:
+                local_mode = "sync"
+                local_ok = bool(self._local.upload(file_path, data))
             local_ms = (time.perf_counter() - local_start) * 1000.0
 
         _ttft_log(
@@ -295,6 +474,7 @@ class V1LayeredStorage(AbstractStorage):
             use_local=use_local,
             remote_ok=remote_ok,
             local_ok=local_ok,
+            local_mode=local_mode,
             has_info=remote_info is not None,
             remote_ms=f"{remote_ms:.3f}",
             local_ms=f"{local_ms:.3f}",

@@ -197,6 +197,20 @@ class V1HashCachedStorage(AbstractStorage):
                 self._cache.put(path, data)
         return results
 
+    def upload_batch_with_info(
+        self, items: list[tuple[str, bytes]]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        fn = getattr(self._backend, "upload_batch_with_info", None)
+        if not callable(fn):
+            return None
+        results = fn(items)
+        if results is None or len(results) != len(items):
+            return results
+        for (path, data), info in zip(items, results):
+            if info is not None:
+                self._cache.put(path, data)
+        return results
+
     def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
         fn = getattr(self._backend, "download_batch", None)
         if not callable(fn):

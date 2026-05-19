@@ -64,6 +64,14 @@ class V1Storage:
             return upload_fn(file_path, data)
         return None
 
+    def upload_batch_with_info(
+        self, items: list[tuple[str, bytes]]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        upload_fn = getattr(self._backend, "upload_batch_with_info", None)
+        if callable(upload_fn):
+            return upload_fn(items)
+        return None
+
     def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
         info_fn = getattr(self._backend, "get_record_info", None)
         if callable(info_fn):
@@ -86,17 +94,16 @@ class V1Storage:
             return download_fn(specs)
         return None
 
-    def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
-        batch_fn = getattr(self._backend, "upload_batch", None)
-        if callable(batch_fn):
-            return batch_fn(items)
-        return None
-
     def delete(self, file_path: str) -> bool:
         del_fn = getattr(self._backend, "delete", None)
         if callable(del_fn):
             return bool(del_fn(file_path))
         return False
+
+    def flush(self) -> None:
+        flush_fn = getattr(self._backend, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
 
     # ----- Full-payload helpers (v0 layout; v1 engine 不直接使用) -----
     def pack_full_payload(

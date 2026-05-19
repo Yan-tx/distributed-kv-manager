@@ -27,6 +27,17 @@ class _DummyStorage(AbstractStorage):
         return None, None
 
 
+class _BatchStorage(_DummyStorage):
+    def __init__(self, ok: bool = True):
+        super().__init__(ok=ok)
+        self.upload_batch_calls: list[list[tuple[str, bytes]]] = []
+
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
+        self.upload_batch_calls.append(list(items))
+        self.upload_calls.extend(items)
+        return [self.ok] * len(items)
+
+
 class V1LayeredStorageTests(unittest.TestCase):
     def setUp(self):
         self._old_env = os.environ.get("DKV_REMOTE_WRITE_METRICS")
@@ -73,6 +84,30 @@ class V1LayeredStorageTests(unittest.TestCase):
         self.assertIn("bytes=6", joined)
         self.assertIn("remote_ok=True", joined)
         self.assertIn("use_local=True", joined)
+
+    def test_upload_batch_writes_remote_batch_and_front_layers_local(self):
+        local = _BatchStorage()
+        remote = _BatchStorage()
+        storage = V1LayeredStorage(
+            local,
+            remote,
+            layer_split_front=2,
+            remote_write_metrics_log=False,
+            async_local_write=False,
+        )
+
+        items = [
+            ("h/model.layers.0.self_attn.attn.safetensors", b"0"),
+            ("h/model.layers.3.self_attn.attn.safetensors", b"3"),
+            ("h/model.layers.1.self_attn.attn.safetensors", b"1"),
+        ]
+
+        self.assertEqual(storage.upload_batch(items), [True, True, True])
+        self.assertEqual(remote.upload_batch_calls, [items])
+        self.assertEqual(
+            local.upload_batch_calls,
+            [[items[0], items[2]]],
+        )
 
 
 if __name__ == "__main__":
