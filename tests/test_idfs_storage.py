@@ -9,9 +9,13 @@ from distributed_kv_manager.storage.v1.layered_storage import V1LayeredStorage
 
 
 class _FakeIdfsClient:
-    def __init__(self):
+    instances = []
+
+    def __init__(self, *args, **kwargs):
         self.files = {}
         self.closed = False
+        self.kwargs = kwargs
+        _FakeIdfsClient.instances.append(self)
 
     def write_file(self, path: str, data: bytes) -> bool:
         self.files[path] = bytes(data)
@@ -66,6 +70,32 @@ def test_idfs_storage_path_resolution_and_roundtrip():
     assert client.closed is True
 
 
+def test_idfs_storage_upload_batch_uses_client_pool():
+    _FakeIdfsClient.instances = []
+    with patch(
+        "distributed_kv_manager.storage.idfs_storage._IdfsLibClient",
+        _FakeIdfsClient,
+    ):
+        storage = IdfsStorage(
+            "/kvcache",
+            parallel_clients=4,
+            upload_workers=4,
+            io_chunk_size=1024 * 1024,
+            fsync_mode="batch",
+        )
+
+    try:
+        items = [(f"h{i}/kv.bin", f"payload-{i}".encode()) for i in range(32)]
+        assert storage.upload_batch(items) == [True] * len(items)
+        writers = [client for client in _FakeIdfsClient.instances if client.files]
+        assert len(writers) > 1
+        for path, data in items:
+            target = f"/kvcache/{path}"
+            assert any(client.files.get(target) == data for client in writers)
+    finally:
+        storage.close()
+
+
 def test_storage_factory_supports_idfs_backend():
     config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
@@ -90,6 +120,29 @@ def test_storage_factory_supports_idfs_backend():
     assert storage.kwargs["client_id"] == "dkv-test"
     assert storage.kwargs["library_path"] == "/usr/lib64/libidfsfs.so"
     assert storage.kwargs["options"] == {"tenant": "llm"}
+
+
+def test_storage_factory_passes_idfs_parallel_options():
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            storage_type="as13000",
+            storage_dir="/logical/kvcache",
+            idfs_parallel_clients=8,
+            idfs_upload_workers=6,
+            idfs_io_chunk_size=8 * 1024 * 1024,
+            idfs_fsync_mode="batch",
+            enable_ssd_caching=False,
+        )
+    )
+
+    with patch("distributed_kv_manager.storage.factory.IdfsStorage", _DummyIdfsStorage):
+        storage = StorageFactory.create_storage(config)
+
+    assert isinstance(storage, _DummyIdfsStorage)
+    assert storage.kwargs["parallel_clients"] == 8
+    assert storage.kwargs["upload_workers"] == 6
+    assert storage.kwargs["io_chunk_size"] == 8 * 1024 * 1024
+    assert storage.kwargs["fsync_mode"] == "batch"
 
 
 def test_storage_factory_supports_idfs_remote_aliases():

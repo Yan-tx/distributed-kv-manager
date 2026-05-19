@@ -15,6 +15,7 @@ class LocalStorageTests(unittest.TestCase):
         self.storage = LocalStorage(self.tmp_dir)
 
     def tearDown(self):
+        self.storage.close()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     @unittest.skipIf(torch is None, "torch 未安装，跳过张量读写测试")
@@ -38,6 +39,21 @@ class LocalStorageTests(unittest.TestCase):
         self.assertTrue(self.storage.exists("filex.bin"))
         self.storage.delete("filex.bin")
         self.assertFalse(self.storage.exists("filex.bin"))
+
+    def test_upload_batch_download_batch(self):
+        self.storage.close()
+        self.storage = LocalStorage(self.tmp_dir, upload_workers=2)
+        items = [
+            ("batch/a.bin", b"a"),
+            ("batch/b.bin", b"bb"),
+            ("batch/c.bin", b"ccc"),
+        ]
+
+        self.assertEqual(self.storage.upload_batch(items), [True, True, True])
+        self.assertEqual(
+            self.storage.download_batch([path for path, _data in items]),
+            [data for _path, data in items],
+        )
 
 if __name__ == "__main__":
     unittest.main()

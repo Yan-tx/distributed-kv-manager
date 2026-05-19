@@ -3,6 +3,7 @@ import os
 import io
 import torch
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Tuple
 
 from .base import AbstractStorage
@@ -17,10 +18,36 @@ logger = logging.getLogger("LocalStorage")
 class LocalStorage(AbstractStorage):
     """本地文件系统存储实现"""
 
-    def __init__(self, local_dir: str):
+    def __init__(self, local_dir: str, upload_workers: Optional[int] = None):
         self.local_dir = local_dir
         os.makedirs(self.local_dir, exist_ok=True)
-        logger.info(f"Initialized LocalStorage with directory: {self.local_dir}")
+        self._upload_workers = self._resolve_upload_workers(upload_workers)
+        self._upload_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=self._upload_workers,
+                thread_name_prefix="local-storage-upload",
+            )
+            if self._upload_workers > 1
+            else None
+        )
+        logger.info(
+            "Initialized LocalStorage with directory: %s upload_workers=%d",
+            self.local_dir,
+            self._upload_workers,
+        )
+
+    @staticmethod
+    def _resolve_upload_workers(upload_workers: Optional[int]) -> int:
+        if upload_workers is not None:
+            try:
+                return max(1, int(upload_workers))
+            except Exception:
+                return 1
+        raw = os.getenv("DKV_LOCAL_UPLOAD_WORKERS", "1").strip()
+        try:
+            return max(1, int(raw))
+        except Exception:
+            return 1
 
     def upload(self, file_path: str, data: bytes) -> bool:
         """上传数据到本地文件系统"""
@@ -42,6 +69,30 @@ class LocalStorage(AbstractStorage):
         except Exception as e:
             logger.error(f"Failed to upload data to {file_path}: {e}")
             return False
+
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
+        """批量上传本地文件，返回顺序与输入一致。
+
+        当 local_upload_workers/DKV_LOCAL_UPLOAD_WORKERS > 1 时，多个独立文件
+        会并发写入；否则保持逐个写入的保守行为。
+        """
+        if not items:
+            return []
+        executor = self._upload_executor
+        if executor is None or len(items) == 1:
+            return [self.upload(file_path, data) for file_path, data in items]
+        futures = [
+            executor.submit(self.upload, file_path, data)
+            for file_path, data in items
+        ]
+        results: list[bool] = []
+        for future in futures:
+            try:
+                results.append(bool(future.result()))
+            except Exception as exc:
+                logger.error("LocalStorage upload worker failed: %s", exc)
+                results.append(False)
+        return results
 
     def download(self, file_path: str) -> Optional[bytes]:
         """从本地文件系统下载数据"""
@@ -71,6 +122,9 @@ class LocalStorage(AbstractStorage):
         except Exception as e:
             logger.error(f"下载文件 {file_path} 失败: {e}")
             return None
+
+    def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
+        return [self.download(file_path) for file_path in file_paths]
 
     def exists(self, file_path: str) -> bool:
         """检查文件是否存在"""
@@ -138,3 +192,14 @@ class LocalStorage(AbstractStorage):
         except Exception as e:
             logger.error(f"Failed to list files with prefix {prefix}: {e}")
             return []
+
+    def close(self) -> None:
+        if self._upload_executor is not None:
+            self._upload_executor.shutdown(wait=True)
+            self._upload_executor = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

@@ -1,9 +1,11 @@
 import ctypes
 import errno
+import hashlib
 import logging
 import os
 import posixpath
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from ctypes.util import find_library
 from typing import Any, Optional, Tuple
 
@@ -31,12 +33,14 @@ class _IdfsLibClient:
         options: Optional[dict[str, Any]] = None,
         library_path: Optional[str] = None,
         io_chunk_size: int = 4 * 1024 * 1024,
+        fsync_mode: str = "per_file",
     ) -> None:
         self._config_path = config_path
         self._mount_root = self._normalize_posix_path(mount_root, ensure_absolute=True)
         self._client_id = client_id
         self._options = dict(options or {})
         self._io_chunk_size = max(64 * 1024, int(io_chunk_size))
+        self._fsync_mode = self._normalize_fsync_mode(fsync_mode)
         self._lock = threading.RLock()
         self._mount = ctypes.c_void_p()
         self._mounted = False
@@ -44,6 +48,16 @@ class _IdfsLibClient:
         self._lib = self._load_library(library_path)
         self._bind_api()
         self._initialize_mount()
+
+    @staticmethod
+    def _normalize_fsync_mode(mode: str) -> str:
+        normalized = str(mode or "per_file").strip().lower()
+        if normalized in ("per_file", "file", "always", "true", "1", "yes"):
+            return "per_file"
+        if normalized in ("batch", "none", "off", "false", "0", "no"):
+            return "none" if normalized in ("none", "off", "false", "0", "no") else "batch"
+        logger.warning("Unknown idfs_fsync_mode=%s; falling back to per_file", mode)
+        return "per_file"
 
     @staticmethod
     def _normalize_posix_path(path: str, ensure_absolute: bool = True) -> str:
@@ -294,7 +308,7 @@ class _IdfsLibClient:
                         raise RuntimeError(f"idfs_write returned 0 for {path}")
                     offset += wrote
 
-                if self._idfs_fsync is not None:
+                if self._fsync_mode == "per_file" and self._idfs_fsync is not None:
                     ret = int(self._idfs_fsync(self._mount, fd, 0))
                     if ret < 0:
                         raise RuntimeError(f"idfs_fsync failed for {path}: {self._format_error(ret)}")
@@ -356,6 +370,63 @@ class _IdfsLibClient:
             return False
 
 
+class _IdfsClientPool:
+    """Path-sharded pool of independent libidfsfs clients.
+
+    Each _IdfsLibClient still serializes operations on its own mount handle, but
+    writes to different shards can proceed through separate clients.
+    """
+
+    def __init__(
+        self,
+        *,
+        size: int,
+        config_path: Optional[str] = None,
+        mount_root: str = "/",
+        client_id: Optional[str] = None,
+        options: Optional[dict[str, Any]] = None,
+        library_path: Optional[str] = None,
+        io_chunk_size: int = 4 * 1024 * 1024,
+        fsync_mode: str = "per_file",
+    ) -> None:
+        self._clients: list[_IdfsLibClient] = []
+        count = max(1, int(size))
+        try:
+            for idx in range(count):
+                shard_client_id = (
+                    f"{client_id}-{idx}" if client_id and count > 1 else client_id
+                )
+                self._clients.append(
+                    _IdfsLibClient(
+                        config_path=config_path,
+                        mount_root=mount_root,
+                        client_id=shard_client_id,
+                        options=options,
+                        library_path=library_path,
+                        io_chunk_size=io_chunk_size,
+                        fsync_mode=fsync_mode,
+                    )
+                )
+        except Exception:
+            self.close()
+            raise
+
+    def client_for_path(self, path: str) -> _IdfsLibClient:
+        if len(self._clients) == 1:
+            return self._clients[0]
+        digest = hashlib.blake2b(str(path).encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest, "big") % len(self._clients)
+        return self._clients[idx]
+
+    def close(self) -> None:
+        for client in self._clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._clients.clear()
+
+
 class IdfsStorage(AbstractStorage):
     """libidfsfs-backed storage implementation."""
 
@@ -369,16 +440,61 @@ class IdfsStorage(AbstractStorage):
         options: Optional[dict[str, Any]] = None,
         library_path: Optional[str] = None,
         client: Optional[Any] = None,
+        parallel_clients: int = 1,
+        upload_workers: Optional[int] = None,
+        io_chunk_size: int = 4 * 1024 * 1024,
+        fsync_mode: str = "per_file",
     ) -> None:
         self.idfs_dir = self._normalize_root(idfs_dir)
-        self._client = client or _IdfsLibClient(
-            config_path=config_path,
-            mount_root=mount_root,
-            client_id=client_id,
-            options=options,
-            library_path=library_path,
+        self._client_pool: Optional[_IdfsClientPool] = None
+        self._client: Optional[Any] = client
+        self._parallel_clients = max(1, int(parallel_clients or 1))
+        self._upload_workers = max(
+            1,
+            int(
+                upload_workers
+                if upload_workers is not None
+                else self._parallel_clients
+            ),
         )
-        logger.info("Initialized IdfsStorage with directory: %s", self.idfs_dir)
+        self._upload_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=self._upload_workers,
+                thread_name_prefix="idfs-upload",
+            )
+            if self._upload_workers > 1
+            else None
+        )
+        if self._client is None:
+            if self._parallel_clients > 1:
+                self._client_pool = _IdfsClientPool(
+                    size=self._parallel_clients,
+                    config_path=config_path,
+                    mount_root=mount_root,
+                    client_id=client_id,
+                    options=options,
+                    library_path=library_path,
+                    io_chunk_size=io_chunk_size,
+                    fsync_mode=fsync_mode,
+                )
+            else:
+                self._client = _IdfsLibClient(
+                    config_path=config_path,
+                    mount_root=mount_root,
+                    client_id=client_id,
+                    options=options,
+                    library_path=library_path,
+                    io_chunk_size=io_chunk_size,
+                    fsync_mode=fsync_mode,
+                )
+        logger.info(
+            "Initialized IdfsStorage with directory: %s parallel_clients=%d upload_workers=%d fsync_mode=%s io_chunk_size=%d",
+            self.idfs_dir,
+            self._parallel_clients,
+            self._upload_workers,
+            fsync_mode,
+            int(io_chunk_size),
+        )
 
     @staticmethod
     def _normalize_root(root: str) -> str:
@@ -393,26 +509,66 @@ class IdfsStorage(AbstractStorage):
             return self.idfs_dir
         return posixpath.join(self.idfs_dir, relative)
 
-    def upload(self, file_path: str, data: bytes) -> bool:
-        target = self._resolve_path(file_path)
+    def _client_for_target(self, target: str) -> Any:
+        if self._client_pool is not None:
+            return self._client_pool.client_for_path(target)
+        return self._client
+
+    def _upload_resolved(self, target: str, data: bytes) -> bool:
         try:
-            return bool(self._client.write_file(target, data))
+            client = self._client_for_target(target)
+            return bool(client.write_file(target, data))
         except Exception as exc:
             logger.error("Failed to upload data to %s: %s", target, exc)
             return False
 
+    def upload(self, file_path: str, data: bytes) -> bool:
+        target = self._resolve_path(file_path)
+        return self._upload_resolved(target, data)
+
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> list[bool]:
+        if not items:
+            return []
+        resolved = [
+            (file_path, self._resolve_path(file_path), data)
+            for file_path, data in items
+        ]
+        executor = self._upload_executor
+        if executor is None or len(resolved) == 1:
+            return [
+                self._upload_resolved(target, data)
+                for _file_path, target, data in resolved
+            ]
+        futures = [
+            executor.submit(self._upload_resolved, target, data)
+            for _file_path, target, data in resolved
+        ]
+        results: list[bool] = []
+        for future in futures:
+            try:
+                results.append(bool(future.result()))
+            except Exception as exc:
+                logger.error("IDFS upload worker failed: %s", exc)
+                results.append(False)
+        return results
+
     def download(self, file_path: str) -> Optional[bytes]:
         target = self._resolve_path(file_path)
         try:
-            return self._client.read_file(target)
+            client = self._client_for_target(target)
+            return client.read_file(target)
         except Exception as exc:
             logger.error("Failed to download data from %s: %s", target, exc)
             return None
 
+    def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
+        return [self.download(file_path) for file_path in file_paths]
+
     def exists(self, file_path: str) -> bool:
         target = self._resolve_path(file_path)
         try:
-            return bool(self._client.exists(target))
+            client = self._client_for_target(target)
+            return bool(client.exists(target))
         except Exception:
             return False
 
@@ -433,12 +589,19 @@ class IdfsStorage(AbstractStorage):
     def delete(self, file_path: str) -> bool:
         target = self._resolve_path(file_path)
         try:
-            return bool(self._client.delete(target))
+            client = self._client_for_target(target)
+            return bool(client.delete(target))
         except Exception as exc:
             logger.error("Failed to delete %s: %s", target, exc)
             return False
 
     def close(self) -> None:
+        if self._upload_executor is not None:
+            self._upload_executor.shutdown(wait=True)
+            self._upload_executor = None
+        if self._client_pool is not None:
+            self._client_pool.close()
+            self._client_pool = None
         close_fn = getattr(self._client, "close", None)
         if callable(close_fn):
             close_fn()

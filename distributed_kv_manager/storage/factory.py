@@ -86,6 +86,12 @@ class StorageFactory:
             cache_dir,
         )
 
+        def _create_local_storage(root_dir: str) -> LocalStorage:
+            return LocalStorage(
+                str(root_dir),
+                upload_workers=int(_get("local_upload_workers", 1)),
+            )
+
         def _create_idfs_storage(root_dir: str) -> IdfsStorage:
             return IdfsStorage(
                 str(root_dir),
@@ -94,6 +100,12 @@ class StorageFactory:
                 client_id=_get("idfs_client_id", None),
                 options=_get("idfs_options", None),
                 library_path=_get("idfs_library_path", None),
+                parallel_clients=int(_get("idfs_parallel_clients", 1)),
+                upload_workers=int(
+                    _get("idfs_upload_workers", _get("idfs_parallel_clients", 1))
+                ),
+                io_chunk_size=int(_get("idfs_io_chunk_size", 4 * 1024 * 1024)),
+                fsync_mode=str(_get("idfs_fsync_mode", "per_file")),
             )
 
         def _memory_capacity_bytes() -> Optional[int]:
@@ -134,7 +146,7 @@ class StorageFactory:
         elif stype == "local":
             # 本地文件系统存储
             local_dir = _get("local_dir", "/tmp/kvcache")
-            base_storage = LocalStorage(str(local_dir))
+            base_storage = _create_local_storage(str(local_dir))
             if mapper_enabled:
                 base_storage = MappedStorage(base_storage, mapper)
 
@@ -147,7 +159,7 @@ class StorageFactory:
             remote_dir = _get("remote_dir", _get("crail_dir", "/crail/kvcache"))
             front_n = _get("layer_split_front", None)
             ratio = float(_get("layer_split_ratio", 0.5))
-            local_backend: AbstractStorage = LocalStorage(str(local_dir))
+            local_backend: AbstractStorage = _create_local_storage(str(local_dir))
 
             # 远端后端选择：remote_backend_class > remote_backend_type / remote_storage_type
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
@@ -174,7 +186,7 @@ class StorageFactory:
                         capacity_bytes=_memory_capacity_bytes()
                     )
                 elif typ == "local":
-                    remote_backend = LocalStorage(str(remote_dir))
+                    remote_backend = _create_local_storage(str(remote_dir))
                 elif typ in ("idfs", "idfsfs", "as13000"):
                     remote_backend = _create_idfs_storage(str(remote_dir))
                 elif typ == "crail" or (typ is None and getattr(kvt, "crail_dir", None) is not None):
@@ -213,6 +225,9 @@ class StorageFactory:
             remote_write_metrics_log = bool(
                 _get("remote_write_metrics_log", False)
             )
+            async_local_write = bool(
+                _get("layered_async_local_write", True)
+            )
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
             append_layout = _get("radix_append_layout", "per_layer")
@@ -226,7 +241,7 @@ class StorageFactory:
                     logger.warning("v1_layered 远端后端动态导入失败: %s (%s)", class_path, e)
                     return None
 
-            local_backend: AbstractStorage = LocalStorage(str(local_dir))
+            local_backend: AbstractStorage = _create_local_storage(str(local_dir))
             if remote_backend_class:
                 cls = _import_backend_v1(remote_backend_class)
                 remote_backend: AbstractStorage = cls(str(remote_dir)) if cls else _NoopRemoteStorage()
@@ -239,7 +254,7 @@ class StorageFactory:
                         capacity_bytes=_memory_capacity_bytes()
                     )
                 elif typ == "local":
-                    remote_backend = LocalStorage(str(remote_dir))
+                    remote_backend = _create_local_storage(str(remote_dir))
                 elif typ in ("idfs", "idfsfs", "as13000"):
                     remote_backend = _create_idfs_storage(str(remote_dir))
                 elif typ == "crail" or (typ is None and getattr(kvt, "crail_dir", None) is not None):
@@ -293,6 +308,7 @@ class StorageFactory:
                 layer_split_front=front_n,
                 stage_remote_to_local=stage_remote_to_local,
                 remote_write_metrics_log=remote_write_metrics_log,
+                async_local_write=async_local_write,
             )
 
         else:

@@ -41,6 +41,29 @@ class AbstractStorage(abc.ABC):
         """从字节流解包KV数据"""
         pass
 
+    # ---- 可选批量 IO 能力 ----
+    def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
+        """批量上传数据。
+
+        默认返回 None，表示后端没有原生或优化过的 batch 能力；
+        上层可以安全退化为逐个 upload。
+        """
+        return None
+
+    def upload_batch_with_info(
+        self, items: list[tuple[str, bytes]]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        """批量上传并返回每个对象的记录位置信息。"""
+        return None
+
+    def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
+        """批量下载数据。"""
+        return None
+
+    def flush(self) -> None:
+        """刷新后端 pending 写入。默认后端无 pending 写入。"""
+        return None
+
     # ---- 扩展：完整负载打包/信息提取 ----
     def pack_full_payload(
         self,
