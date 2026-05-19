@@ -199,9 +199,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_matches: dict[str, _RadixMatch] = {}
         self._pending_meta: dict[str, _PendingMeta] = {}
         self._pending_meta_lock = threading.Lock()
-        self._pending_write_plans: dict[str, _LayerWritePlan] = {}
         self._pending_write_lock = threading.Lock()
-        self._pending_write_flush_scheduled = False
+        self._pending_write_shards: list[dict[str, _LayerWritePlan]] = [{}]
+        self._pending_write_shard_locks: list[threading.Lock] = [threading.Lock()]
+        self._pending_write_shard_scheduled: list[bool] = [False]
         self._offset_meta_cache: dict[str, tuple[int, int, str]] = {}
         self._offset_meta_cache_lock = threading.Lock()
         self._offset_manifest_cache: dict[
@@ -582,12 +583,36 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             "v1_async_stage_workers", max(1, self._async_load_workers)
         )
         self._async_save_workers = self._get_int_config("v1_async_save_workers", 2)
+        default_flush_shards = max(1, self._async_save_workers)
+        self._save_flush_shards = max(
+            1, self._get_int_config("v1_save_flush_shards", default_flush_shards)
+        )
+        self._save_flush_workers = max(
+            1, self._get_int_config("v1_save_flush_workers", self._save_flush_shards)
+        )
+        if self._async_save_workers > 0:
+            self._async_save_workers = max(
+                self._async_save_workers,
+                self._save_flush_workers,
+            )
         self._defer_save_commit = bool(
             self._get_kv_transfer_value("v1_defer_save_commit", True)
+        )
+        self._save_sync_front_layers = bool(
+            self._get_kv_transfer_value("v1_save_sync_front_layers", False)
         )
         self._save_coalesce_ms = max(
             0, self._get_int_config("v1_save_coalesce_ms", 2)
         )
+        self._pending_write_shards = [
+            {} for _ in range(self._save_flush_shards)
+        ]
+        self._pending_write_shard_locks = [
+            threading.Lock() for _ in range(self._save_flush_shards)
+        ]
+        self._pending_write_shard_scheduled = [
+            False for _ in range(self._save_flush_shards)
+        ]
         self._load_warmup_layers = max(
             0, self._get_int_config("v1_load_warmup_layers", 0)
         )
@@ -625,7 +650,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s save_flush_shards=%s save_flush_workers=%s save_sync_front_layers=%s",
             self._async_load_workers,
             self._async_stage_workers,
             self._async_save_workers,
@@ -635,6 +660,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._load_warmup_layers,
             self._defer_save_commit,
             self._save_coalesce_ms,
+            self._save_flush_shards,
+            self._save_flush_workers,
+            self._save_sync_front_layers,
         )
         logger.info(
             "[v1_engine] metadata_batch_probe=%s cross_layer_batch_load=%s cross_layer_preload_raw=%s pinned_cpu_save=%s offset_meta_legacy_write=%s offset_manifest=%s offset_batch_read=%s",
@@ -822,7 +850,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     store_reqs,
                 )
                 return
-            if self._save_executor is None or self._should_sync_layer(layer_name):
+            if self._save_executor is None or self._should_sync_save_layer(layer_name):
                 self._save_layer_batched(
                     layer_name,
                     kv_layer,
@@ -845,7 +873,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if self._defer_save_commit:
                 self._save_one_layer(layer_name, kv_layer, attn_metadata, req)
                 continue
-            if self._save_executor is None or self._should_sync_layer(layer_name):
+            if self._save_executor is None or self._should_sync_save_layer(layer_name):
                 self._save_one_layer(layer_name, kv_layer, attn_metadata, req)
                 continue
             future = self._save_executor.submit(
@@ -863,17 +891,20 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._flush_pending_write_tasks()
             self._finalize_pending_meta()
             return
-        with self._futures_lock:
-            futures = list(self._save_futures)
-            self._save_futures.clear()
-        for f in futures:
-            try:
-                f.result()
-            except Exception as exc:
-                logger.warning(
-                    "[v1_engine] wait_for_save failed: err=%s",
-                    exc,
-                )
+        while True:
+            with self._futures_lock:
+                futures = list(self._save_futures)
+                self._save_futures.clear()
+            if not futures:
+                break
+            for f in futures:
+                try:
+                    f.result()
+                except Exception as exc:
+                    logger.warning(
+                        "[v1_engine] wait_for_save failed: err=%s",
+                        exc,
+                    )
         self._flush_pending_write_tasks()
         self._finalize_pending_meta()
         return
@@ -1746,6 +1777,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if front_n is not None and front_n > sync_cutoff:
             sync_cutoff = int(front_n)
         return layer_idx < sync_cutoff
+
+    def _should_sync_save_layer(self, layer_name: str) -> bool:
+        if not getattr(self, "_save_sync_front_layers", False):
+            return False
+        return self._should_sync_layer(layer_name)
 
     def _radix_match_prefix(
         self, token_ids: list[int], mm_hashes: list[str]
@@ -3277,44 +3313,73 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 plans.append(plan)
         return plans
 
+    def _write_shard_id(self, rel_path: str) -> int:
+        shards = max(1, int(getattr(self, "_save_flush_shards", 1)))
+        if shards == 1:
+            return 0
+        digest = hashlib.blake2b(str(rel_path).encode("utf-8"), digest_size=8).digest()
+        return int.from_bytes(digest, "big") % shards
+
     def _enqueue_write_tasks(self, tasks: list[_LayerWritePlan]) -> None:
         if not tasks:
             return
-        should_schedule = False
-        with self._pending_write_lock:
-            for task in tasks:
-                prev = self._pending_write_plans.get(task.rel_path)
-                if prev is None or task.num_tokens >= prev.num_tokens:
-                    self._pending_write_plans[task.rel_path] = task
-            if (
-                self._save_executor is not None
-                and not self._pending_write_flush_scheduled
-                and self._pending_write_plans
-            ):
-                self._pending_write_flush_scheduled = True
-                should_schedule = True
-        if should_schedule:
+        grouped: dict[int, list[_LayerWritePlan]] = {}
+        for task in tasks:
+            grouped.setdefault(self._write_shard_id(task.rel_path), []).append(task)
+
+        scheduled_futures: list[Any] = []
+        for shard_id, shard_tasks in grouped.items():
+            should_schedule = False
+            lock = self._pending_write_shard_locks[shard_id]
+            with lock:
+                shard = self._pending_write_shards[shard_id]
+                for task in shard_tasks:
+                    prev = shard.get(task.rel_path)
+                    if prev is None or task.num_tokens >= prev.num_tokens:
+                        shard[task.rel_path] = task
+                if (
+                    self._save_executor is not None
+                    and not self._pending_write_shard_scheduled[shard_id]
+                    and shard
+                ):
+                    self._pending_write_shard_scheduled[shard_id] = True
+                    should_schedule = True
+            if not should_schedule:
+                continue
             try:
                 future = self._save_executor.submit(
-                    self._flush_pending_write_tasks, True
+                    self._flush_pending_write_tasks_for_shard,
+                    shard_id,
+                    True,
                 )
             except Exception:
-                with self._pending_write_lock:
-                    self._pending_write_flush_scheduled = False
+                with lock:
+                    self._pending_write_shard_scheduled[shard_id] = False
                 raise
+            scheduled_futures.append(future)
+
+        if scheduled_futures:
             with self._futures_lock:
-                self._save_futures.append(future)
+                self._save_futures.extend(scheduled_futures)
 
     def _flush_pending_write_tasks(self, coalesce: bool = False) -> None:
+        for shard_id in range(len(self._pending_write_shards)):
+            self._flush_pending_write_tasks_for_shard(shard_id, coalesce)
+
+    def _flush_pending_write_tasks_for_shard(
+        self, shard_id: int, coalesce: bool = False
+    ) -> None:
         while True:
             if coalesce and self._save_coalesce_ms > 0:
                 time.sleep(self._save_coalesce_ms / 1000.0)
-            with self._pending_write_lock:
-                if not self._pending_write_plans:
-                    self._pending_write_flush_scheduled = False
+            lock = self._pending_write_shard_locks[shard_id]
+            with lock:
+                shard = self._pending_write_shards[shard_id]
+                if not shard:
+                    self._pending_write_shard_scheduled[shard_id] = False
                     return
-                plans = list(self._pending_write_plans.values())
-                self._pending_write_plans.clear()
+                plans = list(shard.values())
+                shard.clear()
             merged = self._build_layer_write_tasks_from_plans(plans)
             if merged:
                 self._commit_layer_write_tasks(merged)
