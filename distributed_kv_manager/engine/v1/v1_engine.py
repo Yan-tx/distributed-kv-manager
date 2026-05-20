@@ -268,6 +268,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._offset_meta_legacy_write = False
         self._offset_manifest_enabled = True
         self._offset_batch_read = False
+        self._allow_partial_ready_match = False
         self._v1_meta_batch_probe = False
         self._cross_layer_batch_load = True
         self._cross_layer_preload_raw = False
@@ -502,6 +503,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         else "0",
                     )
                 )
+            )
+            self._allow_partial_ready_match = bool(
+                self._get_kv_transfer_value("research_allow_partial_ready_match", False)
             )
 
             # 初始化 v1 元数据 (etcd). 如果失败则视为关闭 External Cache
@@ -983,7 +987,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
                 meta_start = time.perf_counter()
                 try:
-                    meta_exists = self._v1_meta.hash_exists(folder)
+                    meta_exists = self._frontier_exists(folder)
                 except Exception:
                     meta_exists = False
                 meta_ms = (time.perf_counter() - meta_start) * 1000.0
@@ -1181,7 +1185,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         )
                     else:
                         try:
-                            meta_exists = self._v1_meta.hash_exists(folder)
+                            meta_exists = self._frontier_exists(folder)
                         except Exception:
                             meta_exists = False
                         logger.info(
@@ -1803,7 +1807,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             exists_list: Optional[list[bool]] = None
             if self._v1_meta_batch_probe and len(checkpoint_indices) > 1:
                 try:
-                    exists_list = self._v1_meta.hash_exists_batch(
+                    exists_list = self._frontier_exists_batch(
                         [
                             os.path.join(self._storage_path, chunk_hashes[i])
                             for i in checkpoint_indices
@@ -1819,7 +1823,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if exists is None:
                     folder_abs = os.path.join(self._storage_path, chunk_hashes[i])
                     try:
-                        exists = bool(self._v1_meta.hash_exists(folder_abs))
+                        exists = bool(self._frontier_exists(folder_abs))
                     except Exception:
                         exists = False
                 if not exists:
@@ -1837,7 +1841,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         exists_list: Optional[list[bool]] = None
         if self._v1_meta_batch_probe and len(chunk_hashes) > 1:
             try:
-                exists_list = self._v1_meta.hash_exists_batch(
+                exists_list = self._frontier_exists_batch(
                     [os.path.join(self._storage_path, h) for h in chunk_hashes]
                 )
             except Exception:
@@ -1848,7 +1852,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else:
                 folder_abs = os.path.join(self._storage_path, h)
                 try:
-                    exists = self._v1_meta.hash_exists(folder_abs)
+                    exists = self._frontier_exists(folder_abs)
                 except Exception:
                     exists = False
             if not exists:
@@ -1863,6 +1867,51 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_ends,
             chunk_hashes,
         )
+
+    def _frontier_exists(self, folder_abs: str) -> bool:
+        if self._v1_meta is None:
+            return False
+        if not self._v1_meta.hash_exists(folder_abs):
+            return False
+        try:
+            state = self._v1_meta.get_frontier_state(folder_abs)
+        except Exception:
+            state = None
+        return self._is_frontier_state_matchable(state)
+
+    def _frontier_exists_batch(self, folder_abs_list: list[str]) -> list[bool]:
+        if self._v1_meta is None:
+            return [False] * len(folder_abs_list)
+        exists_list = self._v1_meta.hash_exists_batch(folder_abs_list)
+        positives = [
+            folder_abs
+            for folder_abs, exists in zip(folder_abs_list, exists_list)
+            if exists
+        ]
+        states_by_folder: dict[str, Optional[dict[str, Any]]] = {}
+        if positives:
+            try:
+                state_list = self._v1_meta.get_frontier_state_batch(positives)
+                states_by_folder = dict(zip(positives, state_list))
+            except Exception:
+                states_by_folder = {folder_abs: None for folder_abs in positives}
+        return [
+            bool(exists)
+            and self._is_frontier_state_matchable(states_by_folder.get(folder_abs))
+            for folder_abs, exists in zip(folder_abs_list, exists_list)
+        ]
+
+    def _is_frontier_state_matchable(
+        self, state: Optional[dict[str, Any]]
+    ) -> bool:
+        if state is None:
+            return True
+        readiness = str(state.get("readiness") or "FULL_READY").upper()
+        if readiness in ("FULL_READY", "READY"):
+            return True
+        if readiness == "PARTIAL_READY":
+            return bool(getattr(self, "_allow_partial_ready_match", False))
+        return False
 
     def _radix_checkpoint_indices(self, chunk_count: int) -> list[int]:
         if chunk_count <= 0:

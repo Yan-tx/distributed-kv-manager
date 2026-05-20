@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from distributed_kv_manager.metadata.etcd import KVMetadata, KVMetadataManager
 
@@ -132,6 +133,9 @@ class V1MetadataClient:
         folder_abs: str,
         num_tokens: int,
         file_size: int,
+        readiness: str = "FULL_READY",
+        capsule_id: Optional[str] = None,
+        frontier_version: int = 0,
     ) -> None:
         now = int(time.time())
         expire = int(self._default_expire or 0)
@@ -155,7 +159,58 @@ class V1MetadataClient:
             ext_data_len=0,
         )
         self.put_metadata(meta)
+        self.put_frontier_state(
+            folder_abs,
+            {
+                "readiness": str(readiness),
+                "capsule_id": None if capsule_id is None else str(capsule_id),
+                "frontier_version": int(frontier_version),
+                "num_tokens": int(num_tokens),
+                "file_size": int(file_size),
+                "updated_at": now,
+            },
+        )
         self._set_cached_hash_exists(folder_abs, True)
+
+    def put_frontier_state(self, folder_abs: str, state: dict[str, Any]) -> None:
+        try:
+            self.put_raw(self._frontier_state_key(folder_abs), self._encode_json(state))
+        except Exception:
+            return
+
+    def get_frontier_state(self, folder_abs: str) -> Optional[dict[str, Any]]:
+        raw = self.get_raw(self._frontier_state_key(folder_abs))
+        return self._decode_json_object(raw)
+
+    def get_frontier_state_batch(
+        self, folder_abs_list: list[str]
+    ) -> list[Optional[dict[str, Any]]]:
+        keys = [self._frontier_state_key(folder_abs) for folder_abs in folder_abs_list]
+        return [self._decode_json_object(raw) for raw in self.get_raw_batch(keys)]
+
+    def put_prefix_capsule(self, capsule_id: str, payload: dict[str, Any]) -> None:
+        try:
+            self.put_raw(
+                self._prefix_capsule_key(capsule_id), self._encode_json(payload)
+            )
+        except Exception:
+            return
+
+    def get_prefix_capsule(self, capsule_id: str) -> Optional[dict[str, Any]]:
+        raw = self.get_raw(self._prefix_capsule_key(capsule_id))
+        return self._decode_json_object(raw)
+
+    def put_frontier_stats(self, capsule_id: str, payload: dict[str, Any]) -> None:
+        try:
+            self.put_raw(
+                self._frontier_stats_key(capsule_id), self._encode_json(payload)
+            )
+        except Exception:
+            return
+
+    def get_frontier_stats(self, capsule_id: str) -> Optional[dict[str, Any]]:
+        raw = self.get_raw(self._frontier_stats_key(capsule_id))
+        return self._decode_json_object(raw)
 
     def scan_by_session_layer(
         self,
@@ -252,3 +307,35 @@ class V1MetadataClient:
         finally:
             with self._lock:
                 self._pending_access_updates.discard(folder_abs)
+
+    @staticmethod
+    def _encode_json(payload: dict[str, Any]) -> bytes:
+        return json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    @staticmethod
+    def _decode_json_object(raw: Optional[bytes]) -> Optional[dict[str, Any]]:
+        if not raw:
+            return None
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        return decoded if isinstance(decoded, dict) else None
+
+    @staticmethod
+    def _escape_key(value: str) -> str:
+        return str(value).replace("%", "%25").replace("/", "%2F")
+
+    def _frontier_state_key(self, folder_abs: str) -> str:
+        return f"research/frontier_state/{self._escape_key(folder_abs)}"
+
+    def _prefix_capsule_key(self, capsule_id: str) -> str:
+        return f"research/prefix_capsule/{self._escape_key(capsule_id)}"
+
+    def _frontier_stats_key(self, capsule_id: str) -> str:
+        return f"research/frontier_stats/{self._escape_key(capsule_id)}"

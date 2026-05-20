@@ -6,6 +6,7 @@ import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
 from distributed_kv_manager.storage.memory_storage import MemoryStorage
+from distributed_kv_manager.storage.v1.frontier_manifest import FrontierObjectManifest
 from distributed_kv_manager.storage.v1.hash_cached_storage import V1HashCachedStorage
 
 
@@ -92,6 +93,22 @@ class V1Storage:
         download_fn = getattr(self._backend, "download_by_offset_batch", None)
         if callable(download_fn):
             return download_fn(specs)
+        return None
+
+    def upload_frontier_manifest(
+        self, frontier_prefix: str, manifest: FrontierObjectManifest
+    ) -> bool:
+        fn = getattr(self._backend, "upload_frontier_manifest", None)
+        if callable(fn):
+            return bool(fn(frontier_prefix, manifest))
+        return False
+
+    def download_frontier_manifest(
+        self, frontier_prefix: str
+    ) -> Optional[FrontierObjectManifest]:
+        fn = getattr(self._backend, "download_frontier_manifest", None)
+        if callable(fn):
+            return fn(frontier_prefix)
         return None
 
     def delete(self, file_path: str) -> bool:

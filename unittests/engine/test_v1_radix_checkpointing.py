@@ -16,14 +16,25 @@ except ImportError:  # pragma: no cover
 
 
 class _DummyMetaClient:
-    def __init__(self, present_hashes: set[str]):
+    def __init__(
+        self,
+        present_hashes: set[str],
+        states: dict[str, dict] | None = None,
+    ):
         self._present_hashes = set(present_hashes)
+        self._states = states or {}
 
     def hash_exists(self, folder_abs: str) -> bool:
         return os.path.basename(folder_abs) in self._present_hashes
 
     def hash_exists_batch(self, folder_paths: list[str]) -> list[bool]:
         return [os.path.basename(path) in self._present_hashes for path in folder_paths]
+
+    def get_frontier_state(self, folder_abs: str):
+        return self._states.get(folder_abs)
+
+    def get_frontier_state_batch(self, folder_paths: list[str]):
+        return [self._states.get(path) for path in folder_paths]
 
 
 @unittest.skipIf(V1KVEngineImpl is None or _RadixMatch is None, "v1 engine dependencies unavailable")
@@ -37,6 +48,7 @@ class V1RadixCheckpointingTests(unittest.TestCase):
         engine._radix_store_intermediate = True
         engine._radix_store_every_n = 4
         engine._v1_meta_batch_probe = True
+        engine._allow_partial_ready_match = False
         engine._requests_need_load = {}
         engine._radix_matches = {}
         engine._request_block_ids = {}
@@ -129,6 +141,32 @@ class V1RadixCheckpointingTests(unittest.TestCase):
             [item.radix_chunk_ranges for item in store_reqs],
             [[(0, 64, "h4")], [(64, 128, "h8")], [(128, 160, "h10")]],
         )
+
+    def test_radix_match_prefix_respects_frontier_readiness(self):
+        engine = self._make_engine()
+        engine._radix_store_every_n = 2
+        engine._radix_build_chain = lambda token_ids, mm_hashes: (  # type: ignore[method-assign]
+            [16, 32, 48, 64],
+            ["h1", "h2", "h3", "h4"],
+        )
+        engine._v1_meta = _DummyMetaClient(
+            {"h2", "h4"},
+            {
+                os.path.join("/kvcache/v1", "h2"): {"readiness": "FULL_READY"},
+                os.path.join("/kvcache/v1", "h4"): {"readiness": "PARTIAL_READY"},
+            },
+        )
+
+        match = engine._radix_match_prefix(list(range(64)), [])
+
+        self.assertEqual(match.matched_tokens, 32)
+        self.assertEqual(match.matched_hash, "h2")
+
+        engine._allow_partial_ready_match = True
+        match = engine._radix_match_prefix(list(range(64)), [])
+
+        self.assertEqual(match.matched_tokens, 64)
+        self.assertEqual(match.matched_hash, "h4")
 
 
 if __name__ == "__main__":

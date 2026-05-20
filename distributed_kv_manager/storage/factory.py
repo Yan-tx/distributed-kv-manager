@@ -12,6 +12,7 @@ from .composite_storage import CompositeStorage
 from .path_mapper import HashBucketPathMapper, MappedStorage
 from .v1.layered_storage import V1LayeredStorage
 from .v1.append_storage import RadixAppendStorage
+from .v1.frontier_object_storage import FrontierObjectStorage
 
 logger = logging.getLogger("StorageFactory")
 
@@ -231,6 +232,10 @@ class StorageFactory:
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
             append_layout = _get("radix_append_layout", "per_layer")
+            research_frontier_layout = bool(
+                _get("research_frontier_object_storage", False)
+            )
+            research_frontier_stripes = int(_get("research_frontier_stripes", 3))
 
             def _import_backend_v1(class_path: str):
                 try:
@@ -301,6 +306,14 @@ class StorageFactory:
                 # per_layer 布局依赖路径中的 layer 信息，避免被 hash 映射覆盖
                 if not (radix_append and str(append_layout).lower() == "per_layer"):
                     remote_backend = MappedStorage(remote_backend, mapper)
+
+            if research_frontier_layout and not isinstance(
+                remote_backend, _NoopRemoteStorage
+            ):
+                remote_backend = FrontierObjectStorage(
+                    remote_backend,
+                    stripe_count=research_frontier_stripes,
+                )
 
             base_storage = V1LayeredStorage(
                 local_backend,
