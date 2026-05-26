@@ -1,0 +1,13 @@
+Read the following text and answer the question.
+
+$DOC$
+
+Question: $Q$
+
+Choices:
+(A) $C_A$
+(B) $C_B$
+(C) $C_C$
+(D) $C_D$
+
+Only output the final answer in the form: The correct answer is (A), (B), (C), or (D).

@@ -1,0 +1,111 @@
+from pathlib import Path
+from types import SimpleNamespace
+import json
+import sys
+import tempfile
+
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VLLM_ROOT = REPO_ROOT / "vllm"
+if str(VLLM_ROOT) not in sys.path:
+    sys.path.insert(0, str(VLLM_ROOT))
+
+
+def _make_config(storage_dir: str):
+    config_path = Path(storage_dir) / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "kv_transfer_config": {
+                    "storage_type": "local",
+                    "storage_dir": storage_dir,
+                    "local_dir": storage_dir,
+                    "dkv_storage_path": storage_dir,
+                    "etcd_endpoints": ["127.0.0.1:2379"],
+                    "enable_ssd_caching": False,
+                    "enable_prefetch": False,
+                    "radix_enable": False,
+                    "v1_async_save_workers": 0,
+                    "v1_defer_save_commit": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=4),
+        kv_transfer_config=SimpleNamespace(
+            storage_type="local",
+            storage_dir=storage_dir,
+            local_dir=storage_dir,
+            dkv_storage_path=storage_dir,
+            etcd_endpoints=["127.0.0.1:2379"],
+            enable_ssd_caching=False,
+            enable_prefetch=False,
+            config_path=str(config_path),
+            radix_enable=False,
+            v1_async_save_workers=0,
+            v1_defer_save_commit=False,
+        ),
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(),
+    )
+
+
+def test_save_kv_layer_accepts_duck_typed_metadata():
+    from distributed_kv_manager.engine.v1.base import KVConnectorRole
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl, _V1Metadata
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        core = V1KVEngineImpl(_make_config(temp_dir), KVConnectorRole.WORKER)
+        meta = _V1Metadata()
+        meta.add_request(
+            req_id="req1",
+            token_ids=list(range(8)),
+            block_ids=[0, 1],
+            block_size=4,
+            is_store=True,
+            mm_hashes=[],
+        )
+
+        core.bind_connector_metadata(SimpleNamespace(requests=list(meta.requests)))
+        kv_layer = torch.arange(2 * 2 * 4 * 3, dtype=torch.float32).reshape(
+            2, 2, 4, 3
+        )
+        core.save_kv_layer("layer_0", kv_layer, None)
+        core.wait_for_save()
+
+        saved = list(Path(temp_dir).rglob("layer_0.safetensors"))
+        assert saved, "duck-typed metadata should still trigger layer storage"
+
+
+def test_core_take_events_is_empty_list():
+    from distributed_kv_manager.engine.v1.base import KVConnectorRole
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        core = V1KVEngineImpl(_make_config(temp_dir), KVConnectorRole.WORKER)
+        assert core.take_events() == []
+
+
+def test_non_mla_kv_extract_and_inject_preserve_head_layout():
+    from distributed_kv_manager.engine.v1.v1_engine import (
+        _extract_kv_from_layer,
+        _inject_kv_into_layer,
+    )
+
+    layer = torch.arange(2 * 3 * 4 * 4 * 128, dtype=torch.float32).reshape(
+        2, 3, 4, 4, 128
+    )
+    slot_mapping = torch.tensor([0, 3, 7, 11], dtype=torch.long)
+
+    extracted = _extract_kv_from_layer(layer, slot_mapping, object())
+
+    assert tuple(extracted.shape) == (2, 4, 512)
+
+    dst = torch.zeros_like(layer)
+    _inject_kv_into_layer(dst, extracted, slot_mapping, object())
+
+    dst_view = dst.reshape(2, 12, 512)
+    assert torch.equal(dst_view[:, slot_mapping, :], extracted)

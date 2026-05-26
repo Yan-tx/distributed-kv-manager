@@ -223,6 +223,12 @@ class V1HashCachedStorage(AbstractStorage):
                 self._cache.put(p, data)
         return outs
 
+    def flush(self) -> None:
+        flush_fn = getattr(self._backend, "flush", None)
+        if not callable(flush_fn):
+            return
+        flush_fn()
+
     def stage_remote_to_local(self, file_path: str) -> bool:
         fn = getattr(self._backend, "stage_remote_to_local", None)
         if not callable(fn):
@@ -273,4 +279,3 @@ class V1HashCachedStorage(AbstractStorage):
         # 无论后端是否删除成功，都尝试清理缓存，避免返回过期数据
         self._cache.delete(file_path)
         return ok
-

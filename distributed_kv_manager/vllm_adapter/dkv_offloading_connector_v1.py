@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 from types import SimpleNamespace
+import inspect
 import logging
 import torch
 
@@ -115,7 +116,8 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
     # TODO: 若在核心实现中添加分层异步 load/store 的新接口或 metadata 字段，这里需补充转发/绑定
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):  # noqa: D401,E501
-        super().__init__(vllm_config, role)
+        self._init_base(vllm_config, role, kv_cache_config)
+        self.kv_cache_config = kv_cache_config
         self._logger = logging.getLogger(self.__class__.__name__)
         # 在 engine 层创建核心实现，并由本类1:1转发
         self._core: V1KVEngineImpl = init_v1_engine(vllm_config, role)
@@ -123,6 +125,29 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
             "DKVOffloadingConnector(thin) forwarding to engine.v1 core, role=%s",
             getattr(role, "name", "?"),
         )
+
+    def _init_base(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: KVCacheConfig | None,
+    ) -> None:
+        try:
+            params = inspect.signature(KVConnectorBase_V1.__init__).parameters
+            accepts_kv_cache_config = (
+                "kv_cache_config" in params
+                or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+                or len(params) >= 4
+            )
+        except Exception:
+            accepts_kv_cache_config = kv_cache_config is not None
+        if accepts_kv_cache_config:
+            try:
+                super().__init__(vllm_config, role, kv_cache_config)
+                return
+            except TypeError:
+                pass
+        super().__init__(vllm_config, role)
 
     # Worker-side -------------------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
@@ -162,18 +187,28 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
         return self._core.request_finished(request, block_ids)
 
     def take_events(self):
-        return self._core.take_events()
+        take_events = getattr(self._core, "take_events", None)
+        if callable(take_events):
+            return take_events()
+        return []
 
     # --- Metadata binding bridge ---
     # vLLM 会在适配器上绑定/清理 metadata；这里转发到核心，使 worker 侧核心可读取
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         try:
+            super().bind_connector_metadata(connector_metadata)
+        except Exception:
+            pass
+        try:
             self._core.bind_connector_metadata(connector_metadata)  # type: ignore[arg-type]
         except Exception:
-            # 兜底：保存在适配器上
-            super().bind_connector_metadata(connector_metadata)
+            self._logger.exception("Failed to bind connector metadata to DKV core")
 
     def clear_connector_metadata(self) -> None:
+        try:
+            super().clear_connector_metadata()
+        except Exception:
+            pass
         try:
             self._core.clear_connector_metadata()
         except Exception:
@@ -182,7 +217,10 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
     # vLLM 生命周期钩子：与 close 等价，供框架统一调用
     def shutdown(self) -> None:
         self.close()
-        super().clear_connector_metadata()
+        try:
+            super().clear_connector_metadata()
+        except Exception:
+            pass
 
     def close(self):  # noqa: D401
         try:

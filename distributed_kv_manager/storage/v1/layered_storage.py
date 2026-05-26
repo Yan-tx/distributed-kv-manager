@@ -790,6 +790,16 @@ class V1LayeredStorage(AbstractStorage):
             return True
         return self._remote.exists(file_path)
 
+    def flush(self) -> None:
+        for backend in (self._local, self._remote):
+            flush_fn = getattr(backend, "flush", None)
+            if not callable(flush_fn):
+                continue
+            try:
+                flush_fn()
+            except Exception:
+                pass
+
     # -------- staging helpers --------
     def stage_remote_to_local(self, file_path: str) -> bool:
         """Best-effort stage: ensure data is present in local tier.
@@ -947,4 +957,3 @@ class V1LayeredStorage(AbstractStorage):
             except Exception:
                 remote_ok = False
         return bool(local_ok and remote_ok)
-
