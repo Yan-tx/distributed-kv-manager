@@ -86,6 +86,7 @@ def dkv_config(
             "radix_serialize_format": serialize_format,
             "radix_offset_meta": True,
             "radix_request_batch_io": True,
+            "v1_offset_batch_read": True,
             "v1_pinned_cpu_save": True,
             "v1_cross_layer_preload_raw": bool(cross_layer_preload_raw),
         },
