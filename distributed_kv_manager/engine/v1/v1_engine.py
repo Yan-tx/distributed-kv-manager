@@ -1011,7 +1011,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
                 meta_start = time.perf_counter()
                 try:
-                    meta_exists = self._frontier_exists(folder)
+                    meta_exists = self._frontier_exists(
+                        folder, min_tokens=num_tokens_to_check
+                    )
                 except Exception:
                     meta_exists = False
                 meta_ms = (time.perf_counter() - meta_start) * 1000.0
@@ -1199,17 +1201,23 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             False,
                             False,
                         )
-                        meta.add_request(
-                            req_id=req_id,
-                            token_ids=aligned_tokens,
-                            block_ids=block_ids,
-                            block_size=self._block_size,
-                            is_store=True,
-                            mm_hashes=mm_hashes,
-                        )
+                        if available_tokens >= num_tokens_to_check:
+                            meta.add_request(
+                                req_id=req_id,
+                                token_ids=aligned_tokens,
+                                block_ids=block_ids,
+                                block_size=self._block_size,
+                                is_store=True,
+                                mm_hashes=mm_hashes,
+                            )
+                            self._mark_store_prefix_emitted(
+                                req_id, num_tokens_to_check
+                            )
                     else:
                         try:
-                            meta_exists = self._frontier_exists(folder)
+                            meta_exists = self._frontier_exists(
+                                folder, min_tokens=num_tokens_to_check
+                            )
                         except Exception:
                             meta_exists = False
                         logger.info(
@@ -1221,7 +1229,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             True,
                             bool(meta_exists),
                         )
-                        if not meta_exists:
+                        if not meta_exists and available_tokens >= num_tokens_to_check:
                             logger.info(
                                 "[v1_engine] build_connector_meta: new_req=%s -> STORE",
                                 getattr(new_req, "req_id", None),
@@ -1233,6 +1241,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                                 block_size=self._block_size,
                                 is_store=True,
                                 mm_hashes=mm_hashes,
+                            )
+                            self._mark_store_prefix_emitted(
+                                req_id, num_tokens_to_check
                             )
                 continue
 
@@ -1397,6 +1408,76 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     mm_hashes=mm_hashes,
                 )
 
+            # Continue scheduling full-prefix STORE as blocks accumulate for
+            # chunked prefill. The first scheduler step may have only a prefix
+            # of the prompt allocated, so publishing the full prompt hash there
+            # would create a false cache hit.
+            if not self._radix_enable and req_id not in processed_req_ids:
+                req_obj = self._requests.get(req_id)
+                if req_obj is None:
+                    continue
+                token_ids_full = self._get_prompt_token_ids(req_obj)
+                mm_hashes_full = self._get_mm_hashes(req_obj)
+                raw_tokens_full = token_ids_full[: max(0, len(token_ids_full) - 1)]
+                num_tokens_to_check = _align_to_block_size(
+                    len(raw_tokens_full), self._block_size
+                )
+                if num_tokens_to_check <= 0:
+                    continue
+                if not self._should_emit_store_prefix(req_id, num_tokens_to_check):
+                    continue
+                block_ids_full = self._request_block_ids.get(req_id, [])
+                if not block_ids_full:
+                    continue
+                available_tokens = max(
+                    0, len(block_ids_full) * int(self._block_size)
+                )
+                try:
+                    total_tokens = int(
+                        (num_computed[i] if i < len(num_computed) else 0)
+                        + getattr(
+                            scheduler_output,
+                            "num_scheduled_tokens",
+                            {},
+                        ).get(req_id, 0)
+                    )
+                except Exception:
+                    total_tokens = 0
+                if total_tokens > 0:
+                    total_tokens = _align_to_block_size(total_tokens, self._block_size)
+                    available_tokens = min(available_tokens, total_tokens)
+                if available_tokens < num_tokens_to_check:
+                    continue
+                aligned_tokens = raw_tokens_full[:num_tokens_to_check]
+                folder = self._generate_foldername_debug(
+                    torch.tensor(aligned_tokens),
+                    mm_hashes_full,
+                    create_folder=False,
+                )
+                if self._v1_meta is not None:
+                    try:
+                        if self._frontier_exists(
+                            folder, min_tokens=num_tokens_to_check
+                        ):
+                            continue
+                    except Exception:
+                        pass
+                logger.info(
+                    "[v1_engine] build_connector_meta: cached_req=%s -> STORE len=%d",
+                    req_id,
+                    num_tokens_to_check,
+                )
+                meta.add_request(
+                    req_id=req_id,
+                    token_ids=aligned_tokens,
+                    block_ids=block_ids_full,
+                    block_size=self._block_size,
+                    is_store=True,
+                    mm_hashes=mm_hashes_full,
+                )
+                self._mark_store_prefix_emitted(req_id, num_tokens_to_check)
+                continue
+
             # Continue scheduling radix STORE as blocks accumulate for cached reqs.
             # This is required for non-chunked radix too, otherwise first scheduler
             # step may have too few allocated blocks and STORE never gets scheduled.
@@ -1512,6 +1593,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._requests.pop(req_id, None)
             self._request_block_ids.pop(req_id, None)
             self._radix_matches.pop(req_id, None)
+            self._request_store_emitted_tokens.pop(req_id, None)
         self._finalize_pending_meta()
         return False, None
 
@@ -1893,7 +1975,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_hashes,
         )
 
-    def _frontier_exists(self, folder_abs: str) -> bool:
+    def _frontier_exists(
+        self, folder_abs: str, min_tokens: Optional[int] = None
+    ) -> bool:
         if self._v1_meta is None:
             return False
         if not self._v1_meta.hash_exists(folder_abs):
@@ -1902,7 +1986,23 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             state = self._v1_meta.get_frontier_state(folder_abs)
         except Exception:
             state = None
-        return self._is_frontier_state_matchable(state)
+        if not self._is_frontier_state_matchable(state):
+            return False
+        if min_tokens is None:
+            return True
+        try:
+            required = int(min_tokens)
+        except Exception:
+            required = 0
+        if required <= 0:
+            return True
+        if state is None:
+            return False
+        try:
+            stored = int(state.get("num_tokens", 0) or 0)
+        except Exception:
+            stored = 0
+        return stored >= required
 
     def _frontier_exists_batch(self, folder_abs_list: list[str]) -> list[bool]:
         if self._v1_meta is None:
@@ -3319,7 +3419,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return
 
         load_start = time.perf_counter()
-        kv_cache = self._load_layer_kv(layer_name, kv_cache_layer, req)
+        try:
+            expected_tokens = int(req.slot_mapping.numel())
+        except Exception:
+            expected_tokens = None
+        kv_cache = self._load_layer_kv(
+            layer_name,
+            kv_cache_layer,
+            req,
+            expected_tokens=expected_tokens,
+        )
         load_ms = (time.perf_counter() - load_start) * 1000.0
         if kv_cache is None:
             self._trace_pipeline("load_end_miss", layer_name, req)
@@ -4440,4 +4549,3 @@ def init_v1_engine(vllm_config: Any, role: Any = None) -> V1KVEngineImpl:
 def destroy_v1_engine() -> None:
     global _CORE_SINGLETON
     _CORE_SINGLETON = None
-
