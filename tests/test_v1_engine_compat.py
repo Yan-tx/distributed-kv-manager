@@ -109,3 +109,59 @@ def test_non_mla_kv_extract_and_inject_preserve_head_layout():
 
     dst_view = dst.reshape(2, 12, 512)
     assert torch.equal(dst_view[:, slot_mapping, :], extracted)
+
+
+def test_frontier_exists_requires_enough_tokens():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    class _Meta:
+        def hash_exists(self, folder_abs: str) -> bool:
+            return True
+
+        def get_frontier_state(self, folder_abs: str):
+            return {"readiness": "FULL_READY", "num_tokens": 8}
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    core._v1_meta = _Meta()
+
+    assert core._frontier_exists("/tmp/hash")
+    assert core._frontier_exists("/tmp/hash", min_tokens=8)
+    assert not core._frontier_exists("/tmp/hash", min_tokens=16)
+
+
+def test_finalize_loaded_kv_uses_suffix_for_partial_external_load():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    loaded = torch.arange(2 * 10 * 3, dtype=torch.float32).reshape(2, 10, 3)
+    dst = torch.empty(2, 4, 3, dtype=torch.float32)
+
+    out = core._finalize_loaded_kv(loaded, dst, expected_tokens=4)
+
+    assert torch.equal(out, loaded[:, -4:, :])
+
+
+def test_hash_cached_storage_download_batch_uses_cached_entries():
+    from distributed_kv_manager.storage.v1.hash_cached_storage import (
+        V1HashCachedStorage,
+    )
+
+    class _Backend:
+        def __init__(self):
+            self.calls = []
+
+        def upload(self, file_path: str, data: bytes) -> bool:
+            return True
+
+        def download_batch(self, file_paths: list[str]):
+            self.calls.append(list(file_paths))
+            return [f"backend:{path}".encode() for path in file_paths]
+
+    backend = _Backend()
+    storage = V1HashCachedStorage(backend, capacity_bytes=1024)
+    assert storage.upload("hash/a.kvbin", b"cached-a")
+
+    out = storage.download_batch(["hash/a.kvbin", "hash/b.kvbin"])
+
+    assert out == [b"cached-a", b"backend:hash/b.kvbin"]
+    assert backend.calls == [["hash/b.kvbin"]]

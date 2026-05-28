@@ -215,12 +215,29 @@ class V1HashCachedStorage(AbstractStorage):
         fn = getattr(self._backend, "download_batch", None)
         if not callable(fn):
             return None
-        outs = fn(file_paths)
-        if outs is None or len(outs) != len(file_paths):
-            return outs
-        for p, data in zip(file_paths, outs):
+        if not file_paths:
+            return []
+
+        outs: list[Optional[bytes]] = [None] * len(file_paths)
+        missing: list[tuple[int, str]] = []
+        for idx, path in enumerate(file_paths):
+            data = self._cache.get(path)
             if data is not None:
-                self._cache.put(p, data)
+                outs[idx] = data
+            else:
+                missing.append((idx, path))
+
+        if not missing:
+            return outs
+
+        missing_paths = [path for _idx, path in missing]
+        fetched = fn(missing_paths)
+        if fetched is None or len(fetched) != len(missing_paths):
+            return fetched
+        for (idx, path), data in zip(missing, fetched):
+            if data is not None:
+                self._cache.put(path, data)
+            outs[idx] = data
         return outs
 
     def flush(self) -> None:
