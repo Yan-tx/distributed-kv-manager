@@ -1,3 +1,4 @@
+from __future__ import annotations
 import os
 import torch
 import logging
@@ -479,11 +480,22 @@ class KVEngine(DistributedKVEngineBase):
                 kv_cache = kv_caches[layer_idx]
                 key_cache, value_cache = self.split_kv_cache(kv_cache)
                 if key_cache.dim() == 4:
-                    if seq_idx >= key_cache.shape[0]:
-                        logger.error("seq_idx=%d 超过 batch 维度大小=%d", seq_idx, key_cache.shape[0])
+                    # Paged KV layout: [num_blocks, block_size, num_heads, head_dim].
+                    # Count the contiguous valid prefix represented by raw slot ids.
+                    try:
+                        block_size = int(key_cache.shape[1])
+                        slots = resolved_slots[:seq_len].to(device=key_cache.device, dtype=torch.long)
+                        block_ids = torch.div(slots, block_size, rounding_mode="floor")
+                        block_offsets = slots % block_size
+                        valid = (slots >= 0) & (block_ids >= 0) & (block_ids < int(key_cache.shape[0])) & (block_offsets < block_size)
+                        if bool(valid.all().item()):
+                            candidate = min(seq_len, int(slots.numel()))
+                        else:
+                            bad = torch.nonzero(~valid, as_tuple=False)
+                            candidate = int(bad[0].item()) if bad.numel() > 0 else int(valid.sum().item())
+                    except Exception as e:
+                        logger.error("store dim4 slot validation failed: %s", e, exc_info=True)
                         candidate = 0
-                    else:
-                        candidate = min(seq_len, int(key_cache[seq_idx].shape[0]))
                 elif key_cache.dim() == 3:
                     total_tokens = int(key_cache.shape[0])
                     candidate = min(seq_len, max(0, total_tokens - int(start_pos)))
@@ -536,10 +548,14 @@ class KVEngine(DistributedKVEngineBase):
                 gseq = _torch.arange(int(persist_len), dtype=_torch.long, device=current_tokens.device)
                 if key_cache.dim() == 4:
                     try:
-                        selected_k = key_cache[seq_idx][gseq]
-                        selected_v = value_cache[seq_idx][gseq]
+                        slots = persisted_slots[:persist_len].to(device=key_cache.device, dtype=torch.long)
+                        block_size = int(key_cache.shape[1])
+                        block_ids = torch.div(slots, block_size, rounding_mode="floor")
+                        block_offsets = slots % block_size
+                        selected_k = key_cache[block_ids, block_offsets]
+                        selected_v = value_cache[block_ids, block_offsets]
                     except Exception as e:
-                        logger.error("store gather dim4 failed: %s", e, exc_info=True)
+                        logger.error("store gather dim4 paged failed: %s", e, exc_info=True)
                         continue
                 else:
                     global_idx = gseq + int(start_pos) + int(persist_start)
@@ -1201,14 +1217,25 @@ class KVEngine(DistributedKVEngineBase):
                             continue
                         import torch as _torch
                         if dims == 4:
-                            max_win = int(key_cache[seq_idx].shape[0])
-                            eff = min(limit, max_win)
+                            # Paged KV layout: [num_blocks, block_size, num_heads, head_dim].
+                            try:
+                                raw_slots = slice_slots[:limit].to(dtype=_torch.long, device=key_cache.device)
+                                block_size = int(key_cache.shape[1])
+                                block_ids = _torch.div(raw_slots, block_size, rounding_mode="floor")
+                                block_offsets = raw_slots % block_size
+                                valid = (raw_slots >= 0) & (block_ids >= 0) & (block_ids < int(key_cache.shape[0])) & (block_offsets < block_size)
+                                if not bool(valid.all().item()):
+                                    raw_slots = raw_slots[valid]
+                                    block_ids = block_ids[valid]
+                                    block_offsets = block_offsets[valid]
+                                eff = min(int(layer_k.shape[0]), int(block_ids.numel()))
+                            except Exception:
+                                eff = 0
                             if eff <= 0:
                                 continue
-                            dest = _torch.arange(eff, dtype=_torch.long, device=input_tokens.device)
                             write_start = time.perf_counter()
-                            key_cache[seq_idx][dest] = layer_k[:eff].to(key_cache.dtype)
-                            value_cache[seq_idx][dest] = layer_v[:eff].to(value_cache.dtype)
+                            key_cache[block_ids[:eff], block_offsets[:eff]] = layer_k[:eff].to(key_cache.dtype)
+                            value_cache[block_ids[:eff], block_offsets[:eff]] = layer_v[:eff].to(value_cache.dtype)
                             kv_write_ms += (time.perf_counter() - write_start) * 1000.0
                             restored_tokens_for_seq += int(eff)
                         elif dims == 3:
@@ -1523,11 +1550,11 @@ class KVEngine(DistributedKVEngineBase):
             # - 2D: [batch, seq] 或 [batch, variable_seq] → 使用 batch 索引
             # - 1D: [total_tokens] → 使用 [start_pos:end_pos] 切片
             if slot_mapping.dim() == 1:
+                # vLLM paged attention slot_mapping already contains absolute
+                # KV-cache slots. Do not normalize by start_pos here; for
+                # 4D paged KV layout we need the raw slot ids to recover
+                # (block_id, block_offset).
                 current_slots = slot_mapping[start_pos:start_pos + seq_len]
-                try:
-                    current_slots = current_slots - int(start_pos)
-                except Exception:
-                    pass
             else:
                 current_slots = slot_mapping[seq_idx]
         except Exception:
@@ -1551,8 +1578,10 @@ class KVEngine(DistributedKVEngineBase):
         try:
             import torch as _torch
             current_slots = current_slots.to(dtype=_torch.long)
+            # Drop padding slots but keep absolute slot ids. Clamping to
+            # seq_len corrupts paged KV addresses for block ids > 0.
             if current_slots.numel() > 0:
-                current_slots = _torch.clamp(current_slots, min=0, max=max(0, int(seq_len) - 1))
+                current_slots = current_slots[current_slots >= 0]
         except Exception:
             current_slots = current_slots.to(dtype=torch.long)
         return current_slots

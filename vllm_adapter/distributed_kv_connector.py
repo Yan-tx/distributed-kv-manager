@@ -18,6 +18,94 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _scheduler_config_wrapper(kv_transfer_config):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        rank=0,
+        local_rank=0,
+        kv_transfer_config=kv_transfer_config,
+        engine_id="dkv_scheduler_probe",
+    )
+
+
+def _stable_key_for_token_ids(engine, token_ids) -> str:
+    tensor = torch.as_tensor(list(token_ids), dtype=torch.long)
+    session = b"session_0000"
+    return "kv_{}_layer_0_{}.pt".format(session.hex(), engine._tensor_hash(tensor))
+
+
+def _contiguous_len_from_intervals(intervals):
+    if not intervals:
+        return 0
+    intervals = sorted((max(0, int(s)), max(0, int(e))) for s, e in intervals)
+    end = 0
+    for start, stop in intervals:
+        if stop <= end:
+            continue
+        if start > end:
+            break
+        end = max(end, stop)
+    return end
+
+
+def get_scheduler_matched_tokens(
+    kv_transfer_config,
+    token_ids,
+    block_size: int,
+    request_id=None,
+    seq_id=None,
+) -> int:
+    """Return block-aligned external-DKV prefix hit length for vLLM scheduler.
+
+    This is intentionally narrow: single sequence, default session/layer, and
+    contiguous prefix hits only. The scheduler turns the returned token count
+    into computed block ids; worker-side recv then injects those blocks.
+    """
+    try:
+        from distributed_kv_manager.engine import init_engine
+        engine = init_engine(_scheduler_config_wrapper(kv_transfer_config))
+        stable_key = _stable_key_for_token_ids(engine, token_ids)
+        stable_prefix = stable_key[:-3] if stable_key.endswith(".pt") else stable_key
+        etcd_prefix = getattr(engine._meta, "prefix", "/kvmeta")
+        intervals = []
+        for full_key in engine._meta.scan_all_metadata_keys() or []:
+            meta = engine._meta.get_metadata_by_full_key(full_key)
+            if meta is None or getattr(meta, "status", None) != 1:
+                continue
+            rel = full_key
+            if isinstance(rel, str) and rel.startswith(etcd_prefix + "/"):
+                rel = rel[len(etcd_prefix) + 1:]
+            rel = str(rel).lstrip("/")
+            file_path = str(getattr(meta, "file_path", "") or rel)
+            if not (file_path == stable_key or file_path.startswith(stable_prefix)):
+                continue
+            token_idx = str(getattr(meta, "token_idx", "") or "")
+            try:
+                start_s, end_s = token_idx.split("-", 1)
+                start, end = int(start_s), int(end_s)
+            except Exception:
+                start, end = 0, 0
+            if end <= start:
+                # Fall back to payload metadata if token_idx is absent.
+                try:
+                    data = engine._storage_download_kv_bytes(file_path)
+                    info = engine._storage.extract_payload_info(data) if data else {}
+                    pm = info.get("payload_meta", {}) if isinstance(info, dict) else {}
+                    start = int(pm.get("token_offset", 0) or 0)
+                    end = start + int(pm.get("slots_len", pm.get("block_size", 0)) or 0)
+                except Exception:
+                    start, end = 0, 0
+            if end > start:
+                intervals.append((start, end))
+        matched = min(int(len(token_ids)), _contiguous_len_from_intervals(intervals))
+        matched = (matched // int(block_size)) * int(block_size)
+        return max(0, matched)
+    except Exception:
+        logger.exception("DKV scheduler probe failed")
+        return 0
+
+
 import sys as _sys  # diag
 try:
     _sys.stderr.write(
@@ -224,12 +312,91 @@ class DistributedKVConnector(KVConnectorBase):
             pass
         return base_key
 
+    def _restore_scheduler_prefix(
+        self,
+        model_executable,
+        model_input: "ModelInputForGPUWithSamplingMetadata",
+        kv_caches,
+    ) -> int:
+        metas = getattr(model_input, "seq_group_metadata_list", None) or []
+        if len(metas) != 1:
+            return 0
+        meta = metas[0]
+        computed = list(getattr(meta, "computed_block_nums", None) or [])
+        if not computed:
+            return 0
+        seq_items = list(getattr(meta, "seq_data", {}).items())
+        if len(seq_items) != 1:
+            return 0
+        seq_id, seq_data = seq_items[0]
+        token_ids = list(seq_data.get_token_ids())
+        matched_tokens = min(len(token_ids), len(computed) * int(self._block_size))
+        if matched_tokens <= 0:
+            return 0
+        stable_key = _stable_key_for_token_ids(self.engine, token_ids)
+        data = self.engine._storage_download_kv_bytes(stable_key)
+        if data is None:
+            self._dbg(f"[connector] scheduler restore miss data key={stable_key}")
+            return 0
+        keys, values = self.engine._storage.unpack_kv_data(data)
+        if keys is None or values is None:
+            return 0
+        try:
+            matched_tokens = min(matched_tokens, int(keys.shape[1]))
+        except Exception:
+            return 0
+        block_table = list(getattr(meta, "block_tables", {}).get(seq_id, []))
+        if not block_table:
+            return 0
+        slots = []
+        for i in range(matched_tokens):
+            block_idx = i // int(self._block_size)
+            if block_idx >= len(block_table):
+                break
+            block_id = int(block_table[block_idx])
+            slots.append(block_id * int(self._block_size) + (i % int(self._block_size)))
+        if not slots:
+            return 0
+        matched_tokens = len(slots)
+        slot_mapping = torch.as_tensor(
+            slots, dtype=torch.long, device=model_input.input_tokens.device)
+        keys = keys[:, :matched_tokens].to(model_input.input_tokens.device)
+        values = values[:, :matched_tokens].to(model_input.input_tokens.device)
+        from vllm import _custom_ops as ops
+        start_layer = getattr(model_executable.model, "start_layer", 0)
+        end_layer = getattr(model_executable.model, "end_layer", start_layer + len(kv_caches))
+        for layer_id in range(start_layer, end_layer):
+            layer_idx = layer_id - start_layer
+            if layer_idx >= len(kv_caches) or layer_idx >= int(keys.shape[0]):
+                break
+            kv_cache = kv_caches[layer_idx]
+            key_cache, value_cache = kv_cache[0], kv_cache[1]
+            layer = model_executable.model.layers[layer_id]
+            ops.reshape_and_cache_flash(
+                keys[layer_idx].to(key_cache.device),
+                values[layer_idx].to(value_cache.device),
+                key_cache,
+                value_cache,
+                slot_mapping.to(key_cache.device),
+                layer.self_attn.attn.kv_cache_dtype,
+                layer.self_attn.attn._k_scale,
+                layer.self_attn.attn._v_scale,
+            )
+        self._dbg(
+            f"[connector] scheduler_prefix_restored tokens={matched_tokens} key={stable_key}")
+        return matched_tokens
+
     def recv_kv_caches_and_hidden_states(
         self,
         model_executable: torch.nn.Module,
         model_input: "ModelInputForGPUWithSamplingMetadata",
         kv_caches: list[torch.Tensor]
     ) -> tuple[Union[torch.Tensor, IntermediateTensors], bool, "ModelInputForGPUWithSamplingMetadata"]:
+        try:
+            self._restore_scheduler_prefix(model_executable, model_input, kv_caches)
+        except Exception:
+            logger.exception("[connector] scheduler prefix restore failed")
+
         # 默认填充会话/层与稳定键，避免 None 导致键不一致
         stable_key_arg = None
         try:
@@ -268,6 +435,13 @@ class DistributedKVConnector(KVConnectorBase):
         hidden_or_intermediate_states,
     ) -> None:
         block_size = int(self._block_size) if hasattr(self, "_block_size") else BLOCK_SIZE
+        try:
+            metas = getattr(model_input, "seq_group_metadata_list", None) or []
+            if any(getattr(m, "computed_block_nums", None) for m in metas):
+                self._dbg("[connector] skip suffix store after scheduler external-kv hit")
+                return
+        except Exception:
+            pass
         # 入口埋点，确认是否进入 send
         self._dbg("[connector-print] send_enter")
         try:

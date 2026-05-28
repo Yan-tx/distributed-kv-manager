@@ -223,6 +223,12 @@ class V1HashCachedStorage(AbstractStorage):
                 self._cache.put(p, data)
         return outs
 
+    def flush(self) -> None:
+        flush_fn = getattr(self._backend, "flush", None)
+        if not callable(flush_fn):
+            return
+        flush_fn()
+
     def stage_remote_to_local(self, file_path: str) -> bool:
         fn = getattr(self._backend, "stage_remote_to_local", None)
         if not callable(fn):

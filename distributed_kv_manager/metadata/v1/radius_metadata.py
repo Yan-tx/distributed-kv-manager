@@ -1,3 +1,4 @@
+from __future__ import annotations
 """
 带偏移跟踪的 RadixTree 元数据管理。
 

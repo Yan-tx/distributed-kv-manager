@@ -681,15 +681,31 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
     # ---------------- Worker-side ----------------
 
+    def _get_bound_requests(self, caller: str) -> list[Any]:
+        metadata = self._get_connector_metadata()
+        requests = getattr(metadata, "requests", None)
+        if requests is None:
+            if self._probe_trace:
+                try:
+                    sys.stderr.write(
+                        f"[probe] {caller}: metadata={type(metadata).__name__} requests=missing\n"
+                    )
+                except Exception:
+                    pass
+            return []
+        try:
+            return list(requests)
+        except Exception:
+            return []
+
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
         trace_start = time.perf_counter()
         load_req_count = 0
         sync_layer_count = 0
         async_layer_count = 0
         stage_submit_count = 0
-        metadata: _V1Metadata = self._get_connector_metadata()  # type: ignore
-        if metadata is None or not isinstance(metadata, _V1Metadata):
-            logger.warning("[v1_engine] start_load_kv: connector metadata is None")
+        metadata_requests = self._get_bound_requests("start_load_kv")
+        if not metadata_requests:
             _ttft_log(
                 "start_load_kv_skip",
                 reason="missing_metadata",
@@ -708,8 +724,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         warmup_layer_names = self._select_warmup_layers(
             list(layers.keys()), self._load_warmup_layers
         )
-        for req in metadata.requests:
-            if req.is_store:
+        for req in metadata_requests:
+            if bool(getattr(req, "is_store", False)):
                 continue
             load_req_count += 1
             logger.info(
@@ -721,9 +737,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 kv_cache_attr = getattr(layer, "kv_cache", None)
                 if kv_cache_attr is None:
                     continue
-                kv_cache_layer = kv_cache_attr[
-                    getattr(forward_context, "virtual_engine", 0)
-                ]
+                if isinstance(kv_cache_attr, torch.Tensor):
+                    kv_cache_layer = kv_cache_attr
+                else:
+                    kv_cache_layer = kv_cache_attr[
+                        getattr(forward_context, "virtual_engine", 0)
+                    ]
                 layer_attn_metadata = attn_metadata
                 if isinstance(attn_metadata, dict):
                     layer_attn_metadata = attn_metadata.get(
@@ -835,14 +854,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
             except Exception:
                 pass
-        metadata: _V1Metadata = self._get_connector_metadata()  # type: ignore
-        if metadata is None or not isinstance(metadata, _V1Metadata):
-            return
+        metadata_requests = self._get_bound_requests("save_kv_layer")
         # TODO: 分层异步存储思路：
         # - 构造 layer_name 对应的 payload bytes（或 GPU -> host copy）后交给后台线程/IO 队列
         # - 记录 layer -> future，等待 wait_for_save 或 get_finished 清理
         # - 当前实现按 layer_split_front 同步前层/异步后层。
-        store_reqs = [req for req in metadata.requests if req.is_store]
+        store_reqs = [
+            req for req in metadata_requests if bool(getattr(req, "is_store", False))
+        ]
         if not store_reqs:
             return
         if self._radix_request_batch_io:
@@ -893,6 +912,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def wait_for_save(self):
         if self._save_executor is None:
             self._flush_pending_write_tasks()
+            self._flush_storage_writes()
             self._finalize_pending_meta()
             return
         while True:
@@ -910,6 +930,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         exc,
                     )
         self._flush_pending_write_tasks()
+        self._flush_storage_writes()
         self._finalize_pending_meta()
         return
 
@@ -918,6 +939,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         # TODO: 若维护异步 load/store 任务，可在此返回按层/按请求完成的集合供调度侧消费
         return None, None
+
+    def take_events(self) -> list[Any]:
+        return []
 
     # ---------------- Scheduler-side ----------------
 
@@ -1483,6 +1507,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if req_id:
             if self._radix_buffered_writes:
                 self._flush_buffered_writes(req_id)
+            self._flush_storage_writes()
             self._requests_need_load.pop(req_id, None)
             self._requests.pop(req_id, None)
             self._request_block_ids.pop(req_id, None)
@@ -2435,6 +2460,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         for folder_abs, (num_tokens, total_size, ok) in merged.items():
             self._update_pending_meta(folder_abs, num_tokens, total_size, ok)
+
+    def _flush_storage_writes(self) -> None:
+        if self._v1_storage is None:
+            return
+        try:
+            self._v1_storage.flush()
+        except Exception:
+            pass
 
     def _finalize_pending_meta(self) -> None:
         if self._v1_meta is None:
@@ -4326,14 +4359,7 @@ def _inject_kv_into_layer(
     attn_metadata: Any,
 ) -> None:
     shape = dst_kv_cache_layer.shape
-    try:
-        from vllm.v1.attention.backends.mla.common import (  # type: ignore
-            MLACommonMetadata as _MLA,
-        )
-    except Exception:  # pragma: no cover
-        _MLA = object  # type: ignore
-
-    if isinstance(attn_metadata, _MLA):
+    if _is_mla_attention_metadata(attn_metadata):
         num_pages, page_size = int(shape[0]), int(shape[1])
         view = dst_kv_cache_layer.reshape(num_pages * page_size, -1)
         slots = slot_mapping.reshape(-1).to(dtype=torch.long)
@@ -4362,14 +4388,7 @@ def _extract_kv_from_layer(
     slot_mapping: torch.Tensor,
     attn_metadata: Any,
 ) -> torch.Tensor:
-    try:
-        from vllm.v1.attention.backends.mla.common import (  # type: ignore
-            MLACommonMetadata as _MLA,
-        )
-    except Exception:  # pragma: no cover
-        _MLA = object  # type: ignore
-
-    if isinstance(attn_metadata, _MLA):
+    if _is_mla_attention_metadata(attn_metadata):
         num_pages, page_size = int(layer.shape[0]), int(layer.shape[1])
         view = layer.reshape(num_pages * page_size, -1)
         slots = slot_mapping.reshape(-1).to(dtype=torch.long)
@@ -4386,6 +4405,16 @@ def _extract_kv_from_layer(
         return view[:, :0, ...]
     slots = slots[:take].clamp(0, view.shape[1] - 1)
     return view[:, slots, ...]
+
+
+def _is_mla_attention_metadata(attn_metadata: Any) -> bool:
+    try:
+        from vllm.v1.attention.backends.mla.common import (  # type: ignore
+            MLACommonMetadata as _MLA,
+        )
+    except Exception:  # pragma: no cover
+        return False
+    return isinstance(attn_metadata, _MLA)
 
 
 def _align_to_block_size(num_tokens: int, block_size: int) -> int:
