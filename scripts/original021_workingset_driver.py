@@ -203,6 +203,7 @@ cd /workspace/repo
             f"export MOCK_ETCD_DB={run_root}/kv/mock_etcd.sqlite\n"
             "export DKV_TTFT_TRACE=1\n"
             "export DKV_REMOTE_WRITE_METRICS=1\n"
+            f"export DKV_APPEND_OFFSET_READ_WORKERS={args.dkv_append_offset_read_workers}\n"
         )
         cfg = run_root / "configs/dkv_allowed.json"
         kv_json = {
@@ -513,6 +514,7 @@ def main() -> int:
     parser.add_argument("--dkv-warmup-layers", type=int, default=28)
     parser.add_argument("--dkv-async-load-workers", type=int, default=2)
     parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
+    parser.add_argument("--dkv-append-offset-read-workers", type=int, default=8)
     parser.add_argument("--no-dkv-radix-append", action="store_true")
     parser.add_argument("--dkv-cross-layer-preload-raw", action="store_true")
     parser.add_argument("--dkv-serialize-format", choices=["raw", "safetensors"], default="raw")

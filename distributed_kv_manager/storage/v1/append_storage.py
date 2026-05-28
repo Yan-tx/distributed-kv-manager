@@ -107,7 +107,7 @@ class RadixAppendStorage(AbstractStorage):
             "DKV_APPEND_OFFSET_COALESCE_MAX_EXTRA_BYTES", 1024 * 1024
         )
         self._offset_read_workers = max(
-            1, self._read_int_env("DKV_APPEND_OFFSET_READ_WORKERS", 4)
+            1, self._read_int_env("DKV_APPEND_OFFSET_READ_WORKERS", 8)
         )
         self._read_executor: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(max_workers=self._offset_read_workers)
