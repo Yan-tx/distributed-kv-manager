@@ -165,3 +165,54 @@ def test_hash_cached_storage_download_batch_uses_cached_entries():
 
     assert out == [b"cached-a", b"backend:hash/b.kvbin"]
     assert backend.calls == [["hash/b.kvbin"]]
+
+
+def test_append_storage_offset_batch_coalesces_adjacent_records():
+    from distributed_kv_manager.storage.v1.append_storage import RadixAppendStorage
+
+    class _CountingHandle:
+        def __init__(self, handle):
+            self._handle = handle
+            self.read_calls = 0
+
+        def read(self, size=-1):
+            self.read_calls += 1
+            return self._handle.read(size)
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage = RadixAppendStorage(
+            temp_dir,
+            layout="per_layer",
+            flush_writes=True,
+            async_writes=False,
+        )
+        paths = [
+            f"hash-a/model.layers.0.self_attn.attn/chunk-{idx}.kvbin"
+            for idx in range(4)
+        ]
+        payloads = [f"payload-{idx}".encode() for idx in range(4)]
+        infos = [
+            storage.upload_with_info(path, payload)
+            for path, payload in zip(paths, payloads)
+        ]
+        assert all(info is not None for info in infos)
+
+        data_file = storage._get_data_file(paths[0])
+        state = storage._get_state(data_file, create=False)
+        assert state is not None
+        wrapped = _CountingHandle(state.handle)
+        state.handle = wrapped
+
+        specs = [
+            (path, int(info[0]), int(info[1]))
+            for path, info in zip(paths, infos)
+            if info is not None
+        ]
+        out = storage.download_by_offset_batch(specs)
+
+        assert out == payloads
+        assert wrapped.read_calls == 1
+        storage.close()

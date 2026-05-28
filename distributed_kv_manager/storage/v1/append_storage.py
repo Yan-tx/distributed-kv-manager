@@ -99,6 +99,12 @@ class RadixAppendStorage(AbstractStorage):
         self._batch_max_records = int(batch_max_records)
         self._batch_max_delay_ms = int(batch_max_delay_ms)
         self._layout = str(layout or "per_layer").lower()
+        self._offset_coalesce_max_gap_bytes = self._read_int_env(
+            "DKV_APPEND_OFFSET_COALESCE_MAX_GAP_BYTES", 1024 * 1024
+        )
+        self._offset_coalesce_max_extra_bytes = self._read_int_env(
+            "DKV_APPEND_OFFSET_COALESCE_MAX_EXTRA_BYTES", 1024 * 1024
+        )
         if self._layout not in ("per_hash", "per_layer"):
             logger.warning("未知的 layout=%s，回退到 per_layer", self._layout)
             self._layout = "per_layer"
@@ -118,6 +124,16 @@ class RadixAppendStorage(AbstractStorage):
                 target=self._writer_loop, name="radix-append-writer", daemon=True
             )
             self._writer_thread.start()
+
+    @staticmethod
+    def _read_int_env(name: str, default: int) -> int:
+        raw = os.getenv(name)
+        if raw is None or raw == "":
+            return int(default)
+        try:
+            return int(raw)
+        except Exception:
+            return int(default)
 
     @staticmethod
     def _extract_layer_index(file_path: str) -> Optional[int]:
@@ -480,6 +496,49 @@ class RadixAppendStorage(AbstractStorage):
             pass
         return data
 
+    def _coalesce_offset_items(
+        self, items: list[tuple[int, int, int]]
+    ) -> list[list[tuple[int, int, int]]]:
+        if not items:
+            return []
+        max_gap = max(0, int(self._offset_coalesce_max_gap_bytes))
+        max_extra = max(0, int(self._offset_coalesce_max_extra_bytes))
+        groups: list[list[tuple[int, int, int]]] = []
+        current: list[tuple[int, int, int]] = []
+        start = 0
+        end = 0
+        payload = 0
+
+        for idx, offset, size in items:
+            item_start = int(offset)
+            item_end = item_start + int(size)
+            if not current:
+                current = [(idx, item_start, int(size))]
+                start = item_start
+                end = item_end
+                payload = int(size)
+                continue
+
+            gap = max(0, item_start - end)
+            next_end = max(end, item_end)
+            next_payload = payload + int(size)
+            next_extra = (next_end - start) - next_payload
+            if gap <= max_gap and next_extra <= max_extra:
+                current.append((idx, item_start, int(size)))
+                end = next_end
+                payload = next_payload
+                continue
+
+            groups.append(current)
+            current = [(idx, item_start, int(size))]
+            start = item_start
+            end = item_end
+            payload = int(size)
+
+        if current:
+            groups.append(current)
+        return groups
+
     def download_by_offset_batch(
         self, specs: list[tuple[str, int, int]]
     ) -> list[Optional[bytes]]:
@@ -500,15 +559,24 @@ class RadixAppendStorage(AbstractStorage):
                 continue
             items.sort(key=lambda x: x[1])
             with state.lock:
-                for idx, offset, size in items:
+                for group in self._coalesce_offset_items(items):
+                    group_start = group[0][1]
+                    group_end = max(offset + size for _idx, offset, size in group)
+                    span = group_end - group_start
                     try:
-                        state.handle.seek(offset)
-                        data = state.handle.read(size)
+                        state.handle.seek(group_start)
+                        block = state.handle.read(span)
                     except Exception:
                         continue
-                    if len(data) != size:
+                    if len(block) != span:
                         continue
-                    results[idx] = data
+                    for idx, offset, size in group:
+                        begin = offset - group_start
+                        end = begin + size
+                        data = block[begin:end]
+                        if len(data) != size:
+                            continue
+                        results[idx] = data
         return results
 
     def _writer_loop(self) -> None:
