@@ -36,6 +36,8 @@ def dkv_config(
     *,
     layer_split_front: int,
     warmup_layers: int,
+    async_load_workers: int,
+    async_stage_workers: int,
     radix_append: bool,
     cross_layer_preload_raw: bool,
     serialize_format: str,
@@ -67,6 +69,8 @@ def dkv_config(
             "layer_split_front": layer_split_front,
             "extra_config": {"min_store_tokens": 1},
             "v1_load_warmup_layers": warmup_layers,
+            "v1_async_load_workers": int(async_load_workers),
+            "v1_async_stage_workers": int(async_stage_workers),
             "layer_stage_remote_to_local": False,
             "radix_enable": bool(radix_append),
             "radix_chunk_strategy": "fixed",
@@ -100,6 +104,8 @@ def write_configs(args: argparse.Namespace) -> None:
                 run_root,
                 layer_split_front=args.dkv_layer_split_front,
                 warmup_layers=args.dkv_warmup_layers,
+                async_load_workers=args.dkv_async_load_workers,
+                async_stage_workers=args.dkv_async_stage_workers,
                 radix_append=not args.no_dkv_radix_append,
                 cross_layer_preload_raw=args.dkv_cross_layer_preload_raw,
                 serialize_format=args.dkv_serialize_format,
@@ -505,11 +511,15 @@ def main() -> int:
     parser.add_argument("--resource-sample-interval-s", type=int, default=15)
     parser.add_argument("--dkv-layer-split-front", type=int, default=0)
     parser.add_argument("--dkv-warmup-layers", type=int, default=28)
+    parser.add_argument("--dkv-async-load-workers", type=int, default=2)
+    parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
     parser.add_argument("--no-dkv-radix-append", action="store_true")
     parser.add_argument("--dkv-cross-layer-preload-raw", action="store_true")
     parser.add_argument("--dkv-serialize-format", choices=["raw", "safetensors"], default="raw")
     parser.add_argument("--disable-vllm-prefix-cache", action="store_true")
     args = parser.parse_args()
+    if args.dkv_async_stage_workers is None:
+        args.dkv_async_stage_workers = args.dkv_async_load_workers
 
     run_root = Path(args.run_root)
     run_root.mkdir(parents=True, exist_ok=True)

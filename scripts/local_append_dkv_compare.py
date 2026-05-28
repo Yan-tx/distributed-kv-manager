@@ -29,7 +29,14 @@ def _shquote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
-def _write_config(path: Path, *, preload_raw: bool, offset_batch_read: bool) -> None:
+def _write_config(
+    path: Path,
+    *,
+    preload_raw: bool,
+    offset_batch_read: bool,
+    async_load_workers: int,
+    async_stage_workers: int,
+) -> None:
     cfg = {
         "kv_transfer_config": {
             "use_v1": True,
@@ -70,8 +77,8 @@ def _write_config(path: Path, *, preload_raw: bool, offset_batch_read: bool) -> 
             "v1_offset_batch_read": offset_batch_read,
             "v1_pinned_cpu_save": True,
             "v1_cross_layer_preload_raw": preload_raw,
-            "v1_async_load_workers": 4,
-            "v1_async_stage_workers": 4,
+            "v1_async_load_workers": int(async_load_workers),
+            "v1_async_stage_workers": int(async_stage_workers),
             "v1_async_save_workers": 2,
         },
         "rank": 0,
@@ -311,6 +318,8 @@ def run_variant(
         out_dir / "config.json",
         preload_raw=preload_raw,
         offset_batch_read=offset_batch_read,
+        async_load_workers=args.dkv_async_load_workers,
+        async_stage_workers=args.dkv_async_stage_workers,
     )
     service_log = "/dkvtest/service.log"
     host_service_log = out_dir / "service.log"
@@ -345,6 +354,8 @@ def run_variant(
         "repo": str(repo),
         "preload_raw": preload_raw,
         "offset_batch_read": offset_batch_read,
+        "async_load_workers": args.dkv_async_load_workers,
+        "async_stage_workers": args.dkv_async_stage_workers,
         "phases": {phase: _summarize_phase(items) for phase, items in rows.items()},
         "requests": rows,
         "log_metrics": _parse_log(str(host_service_log)) if host_service_log.exists() else {},
@@ -368,7 +379,11 @@ def main() -> int:
     parser.add_argument("--ready-timeout-s", type=int, default=420)
     parser.add_argument("--request-timeout-s", type=int, default=240)
     parser.add_argument("--variants", default="base,opt")
+    parser.add_argument("--dkv-async-load-workers", type=int, default=2)
+    parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
     args = parser.parse_args()
+    if args.dkv_async_stage_workers is None:
+        args.dkv_async_stage_workers = args.dkv_async_load_workers
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
