@@ -39,6 +39,9 @@ def dkv_config(
     async_load_workers: int,
     async_stage_workers: int,
     radix_append: bool,
+    request_batch_io: bool,
+    offset_batch_read: bool,
+    layer_stage_remote_to_local: bool,
     cross_layer_preload_raw: bool,
     serialize_format: str,
 ) -> dict:
@@ -71,7 +74,7 @@ def dkv_config(
             "v1_load_warmup_layers": warmup_layers,
             "v1_async_load_workers": int(async_load_workers),
             "v1_async_stage_workers": int(async_stage_workers),
-            "layer_stage_remote_to_local": False,
+            "layer_stage_remote_to_local": bool(layer_stage_remote_to_local),
             "radix_enable": bool(radix_append),
             "radix_chunk_strategy": "fixed",
             "radix_chunk_tokens": 256,
@@ -85,8 +88,8 @@ def dkv_config(
             "radix_buffered_writes": True,
             "radix_serialize_format": serialize_format,
             "radix_offset_meta": True,
-            "radix_request_batch_io": True,
-            "v1_offset_batch_read": True,
+            "radix_request_batch_io": bool(request_batch_io),
+            "v1_offset_batch_read": bool(offset_batch_read),
             "v1_pinned_cpu_save": True,
             "v1_cross_layer_preload_raw": bool(cross_layer_preload_raw),
         },
@@ -108,6 +111,9 @@ def write_configs(args: argparse.Namespace) -> None:
                 async_load_workers=args.dkv_async_load_workers,
                 async_stage_workers=args.dkv_async_stage_workers,
                 radix_append=not args.no_dkv_radix_append,
+                request_batch_io=not args.no_dkv_request_batch_io,
+                offset_batch_read=args.dkv_offset_batch_read,
+                layer_stage_remote_to_local=args.dkv_layer_stage_remote_to_local,
                 cross_layer_preload_raw=args.dkv_cross_layer_preload_raw,
                 serialize_format=args.dkv_serialize_format,
             ),
@@ -515,8 +521,11 @@ def main() -> int:
     parser.add_argument("--dkv-warmup-layers", type=int, default=28)
     parser.add_argument("--dkv-async-load-workers", type=int, default=2)
     parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
-    parser.add_argument("--dkv-append-offset-read-workers", type=int, default=8)
+    parser.add_argument("--dkv-append-offset-read-workers", type=int, default=1)
     parser.add_argument("--no-dkv-radix-append", action="store_true")
+    parser.add_argument("--no-dkv-request-batch-io", action="store_true")
+    parser.add_argument("--dkv-offset-batch-read", action="store_true")
+    parser.add_argument("--dkv-layer-stage-remote-to-local", action="store_true")
     parser.add_argument("--dkv-cross-layer-preload-raw", action="store_true")
     parser.add_argument("--dkv-serialize-format", choices=["raw", "safetensors"], default="raw")
     parser.add_argument("--disable-vllm-prefix-cache", action="store_true")
