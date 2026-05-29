@@ -227,6 +227,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._write_reserved_tokens: dict[str, int] = {}
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
+        self._request_store_target_tokens: dict[str, int] = {}
         self._requests: dict[str, Any] = {}
         self._request_block_ids: dict[str, list[int]] = {}
 
@@ -965,6 +966,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             mm_hashes = self._get_mm_hashes(request)
             req_id = self._get_req_id(request)
             raw_tokens = token_ids[: max(0, len(token_ids) - 1)]
+            self._set_request_store_target(req_id, len(raw_tokens))
             if len(raw_tokens) <= 0:
                 return 0, False
 
@@ -1122,6 +1124,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req_id = ""
         if req_id:
             self._requests[req_id] = request
+            try:
+                token_ids = self._get_prompt_token_ids(request)
+                raw_len = max(0, len(token_ids) - 1)
+                self._set_request_store_target(req_id, raw_len)
+            except Exception:
+                pass
         try:
             block_groups = blocks.get_block_ids() if blocks is not None else None
         except Exception:
@@ -1145,6 +1153,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req_id = self._get_req_id(new_req)
             processed_req_ids.add(req_id)
             raw_tokens = token_ids[: max(0, len(token_ids) - 1)]
+            store_target = self._set_request_store_target(req_id, len(raw_tokens))
             if len(raw_tokens) <= 0:
                 continue
             # Prefer full block id list captured earlier; merge any new ids from scheduler output.
@@ -1175,6 +1184,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         "[v1_engine] build_connector_meta: new_req=%s -> LOAD",
                         getattr(new_req, "req_id", None),
                     )
+                    if num_tokens_to_check > 0:
+                        self._mark_store_prefix_emitted(req_id, num_tokens_to_check)
                     meta.add_request(
                         req_id=req_id,
                         token_ids=aligned_tokens,
@@ -1229,7 +1240,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             True,
                             bool(meta_exists),
                         )
-                        if not meta_exists and available_tokens >= num_tokens_to_check:
+                        if meta_exists:
+                            self._mark_store_prefix_emitted(
+                                req_id, num_tokens_to_check
+                            )
+                        elif available_tokens >= num_tokens_to_check:
                             logger.info(
                                 "[v1_engine] build_connector_meta: new_req=%s -> STORE",
                                 getattr(new_req, "req_id", None),
@@ -1262,6 +1277,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if self._radix_chunked_storage
                 else []
             )
+            if store_target > 0 and match.matched_tokens >= store_target:
+                self._mark_store_prefix_emitted(req_id, store_target)
 
             if req_id in self._requests_need_load:
                 if match.matched_tokens > 0 and match.matched_hash:
@@ -1408,6 +1425,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     mm_hashes=mm_hashes,
                 )
 
+            if (
+                req_id not in processed_req_ids
+                and req_id not in self._requests_need_load
+                and self._request_store_is_complete(req_id)
+            ):
+                continue
+
             # Continue scheduling full-prefix STORE as blocks accumulate for
             # chunked prefill. The first scheduler step may have only a prefix
             # of the prompt allocated, so publishing the full prompt hash there
@@ -1459,6 +1483,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         if self._frontier_exists(
                             folder, min_tokens=num_tokens_to_check
                         ):
+                            self._mark_store_prefix_emitted(
+                                req_id, num_tokens_to_check
+                            )
                             continue
                     except Exception:
                         pass
@@ -1512,6 +1539,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if self._v1_meta_batch_probe and available_tokens <= 0:
                     continue
                 match = self._radix_match_prefix(raw_tokens_full, mm_hashes_full)
+                target_tokens = self._set_request_store_target(
+                    req_id, len(raw_tokens_full)
+                )
+                if target_tokens > 0 and match.matched_tokens >= target_tokens:
+                    self._mark_store_prefix_emitted(req_id, target_tokens)
+                    continue
                 store_prefixes = self._radix_select_store_prefixes(match)
                 if not store_prefixes:
                     continue
@@ -1594,6 +1627,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._request_block_ids.pop(req_id, None)
             self._radix_matches.pop(req_id, None)
             self._request_store_emitted_tokens.pop(req_id, None)
+            self._request_store_target_tokens.pop(req_id, None)
         self._finalize_pending_meta()
         return False, None
 
@@ -2074,6 +2108,22 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         prev = self._request_store_emitted_tokens.get(req_id, 0)
         if int(end_idx) > int(prev):
             self._request_store_emitted_tokens[req_id] = int(end_idx)
+
+    def _set_request_store_target(self, req_id: str, num_tokens: int) -> int:
+        target = _align_to_block_size(int(num_tokens), self._block_size)
+        if not req_id or target <= 0:
+            return target
+        prev = self._request_store_target_tokens.get(req_id, 0)
+        if target > int(prev):
+            self._request_store_target_tokens[req_id] = target
+        return self._request_store_target_tokens.get(req_id, target)
+
+    def _request_store_is_complete(self, req_id: str) -> bool:
+        target = int(self._request_store_target_tokens.get(req_id, 0) or 0)
+        if target <= 0:
+            return False
+        emitted = int(self._request_store_emitted_tokens.get(req_id, 0) or 0)
+        return emitted >= target
 
     @staticmethod
     def _normalize_block_ids(raw: Any) -> list[int]:
