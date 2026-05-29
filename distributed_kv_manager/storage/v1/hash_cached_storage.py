@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 from typing import Optional, Tuple
@@ -16,12 +17,54 @@ class V1HashDRAMCache:
     - LRU 单位为 hash 目录：淘汰时一次性驱逐该 hash 下的所有 file_path
     """
 
-    def __init__(self, capacity_bytes: int) -> None:
-        self._capacity = max(int(capacity_bytes), 1)
+    def __init__(
+        self,
+        capacity_bytes: int,
+        admission_policy: str = "always",
+        max_group_fraction: float = 1.0,
+    ) -> None:
+        self._capacity = max(int(capacity_bytes), 0)
+        self._admission_policy = self._normalize_policy(admission_policy)
+        try:
+            self._max_group_fraction = max(0.0, min(float(max_group_fraction), 1.0))
+        except Exception:
+            self._max_group_fraction = 1.0
         # OrderedDict: hash_id -> { file_path: bytes }
         self._groups: "OrderedDict[str, dict[str, bytes]]" = OrderedDict()
+        self._group_sizes: dict[str, int] = {}
         self._size: int = 0
         self._lock = threading.RLock()
+        self._stats: dict[str, int] = {
+            "hits": 0,
+            "misses": 0,
+            "hit_bytes": 0,
+            "admit_attempts": 0,
+            "admitted": 0,
+            "admitted_bytes": 0,
+            "write_bypass": 0,
+            "scan_bypass": 0,
+            "oversize_bypass": 0,
+            "evicted_groups": 0,
+            "evicted_bytes": 0,
+        }
+
+    @staticmethod
+    def _normalize_policy(value: str) -> str:
+        normalized = str(value or "always").strip().lower().replace("-", "_")
+        aliases = {
+            "none": "always",
+            "default": "always",
+            "write_through": "always",
+            "read": "read_only",
+            "read_only": "read_only",
+            "no_upload": "read_only",
+            "no_write": "read_only",
+            "scan": "scan_protect",
+            "scan_protect": "scan_protect",
+            "read_only_scan": "read_only_scan_protect",
+            "read_only_scan_protect": "read_only_scan_protect",
+        }
+        return aliases.get(normalized, "always")
 
     @staticmethod
     def _hash_id(file_path: str) -> str:
@@ -37,37 +80,91 @@ class V1HashDRAMCache:
         with self._lock:
             group = self._groups.get(hid)
             if not group:
+                self._stats["misses"] += 1
                 return None
             data = group.get(file_path)
             if data is not None:
                 # 按 hash 组 LRU
                 self._groups.move_to_end(hid)
+                self._stats["hits"] += 1
+                self._stats["hit_bytes"] += len(data)
+            else:
+                self._stats["misses"] += 1
             return data
 
-    def put(self, file_path: str, data: bytes) -> None:
+    def put(self, file_path: str, data: bytes, *, source: str = "read") -> bool:
         if data is None:
-            return
+            return False
         hid = self._hash_id(file_path)
         size = len(data)
         with self._lock:
+            self._stats["admit_attempts"] += 1
+            if self._capacity <= 0:
+                self._stats["oversize_bypass"] += 1
+                return False
             group = self._groups.get(hid)
+            old = group.get(file_path) if group is not None else None
+            if (
+                source == "write"
+                and old is None
+                and self._admission_policy in (
+                    "read_only",
+                    "read_only_scan_protect",
+                )
+            ):
+                self._stats["write_bypass"] += 1
+                return False
+            old_size = len(old) if old is not None else 0
+            current_group_size = self._group_sizes.get(hid, 0)
+            new_group_size = current_group_size - old_size + size
+            max_group_bytes = int(self._capacity * self._max_group_fraction)
+            if max_group_bytes <= 0:
+                max_group_bytes = self._capacity
+            if size > self._capacity or new_group_size > max_group_bytes:
+                self._evict_group_locked(hid)
+                self._stats["oversize_bypass"] += 1
+                return False
+            if (
+                group is None
+                and self._admission_policy in (
+                    "scan_protect",
+                    "read_only_scan_protect",
+                )
+                and self._size > 0
+                and self._size + new_group_size > self._capacity
+            ):
+                self._stats["scan_bypass"] += 1
+                return False
             if group is None:
                 group = {}
                 self._groups[hid] = group
-            old = group.get(file_path)
             if old is not None:
                 self._size -= len(old)
             group[file_path] = data
+            self._group_sizes[hid] = new_group_size
             self._groups.move_to_end(hid)
             self._size += size
+            self._stats["admitted"] += 1
+            self._stats["admitted_bytes"] += size
             self._evict_if_needed()
+            return True
 
     def _evict_if_needed(self) -> None:
         while self._size > self._capacity and self._groups:
             # 按 hash 组淘汰
-            hid, files = self._groups.popitem(last=False)
-            for _, data in files.items():
-                self._size -= len(data)
+            hid, _files = next(iter(self._groups.items()))
+            self._evict_group_locked(hid)
+
+    def _evict_group_locked(self, hid: str) -> None:
+        files = self._groups.pop(hid, None)
+        group_size = self._group_sizes.pop(hid, 0)
+        if not files:
+            return
+        if group_size <= 0:
+            group_size = sum(len(data) for data in files.values())
+        self._size = max(0, self._size - group_size)
+        self._stats["evicted_groups"] += 1
+        self._stats["evicted_bytes"] += group_size
 
     def delete(self, file_path: str) -> bool:
         hid = self._hash_id(file_path)
@@ -77,10 +174,28 @@ class V1HashDRAMCache:
                 return False
             data = group.pop(file_path, None)
             if data is not None:
-                self._size -= len(data)
+                size = len(data)
+                self._size -= size
+                self._group_sizes[hid] = max(
+                    0, self._group_sizes.get(hid, 0) - size
+                )
             if not group:
                 self._groups.pop(hid, None)
+                self._group_sizes.pop(hid, None)
             return data is not None
+
+    def stats(self) -> dict[str, int | str]:
+        with self._lock:
+            out: dict[str, int | str] = dict(self._stats)
+            out.update(
+                {
+                    "capacity_bytes": self._capacity,
+                    "size_bytes": self._size,
+                    "groups": len(self._groups),
+                    "admission_policy": self._admission_policy,
+                }
+            )
+            return out
 
 
 class V1HashCachedStorage(AbstractStorage):
@@ -91,15 +206,34 @@ class V1HashCachedStorage(AbstractStorage):
     - download 先查缓存，miss 再访问后端并写入缓存。
     """
 
-    def __init__(self, backend: AbstractStorage, capacity_bytes: int) -> None:
+    def __init__(
+        self,
+        backend: AbstractStorage,
+        capacity_bytes: int,
+        admission_policy: str | None = None,
+        max_group_fraction: float | None = None,
+    ) -> None:
         self._backend = backend
-        self._cache = V1HashDRAMCache(capacity_bytes)
+        if admission_policy is None:
+            admission_policy = os.getenv("DKV_V1_DRAM_CACHE_ADMISSION", "always")
+        if max_group_fraction is None:
+            try:
+                max_group_fraction = float(
+                    os.getenv("DKV_V1_DRAM_CACHE_MAX_GROUP_FRACTION", "1.0")
+                )
+            except Exception:
+                max_group_fraction = 1.0
+        self._cache = V1HashDRAMCache(
+            capacity_bytes,
+            admission_policy=admission_policy,
+            max_group_fraction=max_group_fraction,
+        )
 
     # ----- 基本 IO -----
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         ok = self._backend.upload(file_path, data)
         if ok:
-            self._cache.put(file_path, data)
+            self._cache.put(file_path, data, source="write")
         return ok
 
     def upload_with_info(
@@ -117,7 +251,7 @@ class V1HashCachedStorage(AbstractStorage):
                 if callable(info_fn):
                     info = info_fn(file_path)
         if ok:
-            self._cache.put(file_path, data)
+            self._cache.put(file_path, data, source="write")
         return info
 
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
@@ -126,7 +260,7 @@ class V1HashCachedStorage(AbstractStorage):
             return data
         data = self._backend.download(file_path)
         if data is not None:
-            self._cache.put(file_path, data)
+            self._cache.put(file_path, data, source="read")
         return data
 
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
@@ -149,7 +283,7 @@ class V1HashCachedStorage(AbstractStorage):
             return None
         data = download_fn(file_path, offset, size)
         if data is not None:
-            self._cache.put(file_path, data)
+            self._cache.put(file_path, data, source="read")
         return data
 
     def download_by_offset_batch(
@@ -181,7 +315,7 @@ class V1HashCachedStorage(AbstractStorage):
                 ]
             for (idx, (path, _offset, _size)), data in zip(missing, outs):
                 if data is not None:
-                    self._cache.put(path, data)
+                    self._cache.put(path, data, source="read")
                 results[idx] = data
         return results
 
@@ -194,7 +328,7 @@ class V1HashCachedStorage(AbstractStorage):
             return results
         for (path, data), ok in zip(items, results):
             if ok:
-                self._cache.put(path, data)
+                self._cache.put(path, data, source="write")
         return results
 
     def upload_batch_with_info(
@@ -208,7 +342,7 @@ class V1HashCachedStorage(AbstractStorage):
             return results
         for (path, data), info in zip(items, results):
             if info is not None:
-                self._cache.put(path, data)
+                self._cache.put(path, data, source="write")
         return results
 
     def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
@@ -236,9 +370,12 @@ class V1HashCachedStorage(AbstractStorage):
             return fetched
         for (idx, path), data in zip(missing, fetched):
             if data is not None:
-                self._cache.put(path, data)
+                self._cache.put(path, data, source="read")
             outs[idx] = data
         return outs
+
+    def cache_stats(self) -> dict[str, int | str]:
+        return self._cache.stats()
 
     def flush(self) -> None:
         flush_fn = getattr(self._backend, "flush", None)

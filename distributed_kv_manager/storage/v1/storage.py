@@ -175,6 +175,21 @@ def create_v1_storage(config) -> V1Storage:
                 )
             except Exception:
                 capacity_bytes = 256 * 1024 * 1024
-        backend = V1HashCachedStorage(backend, capacity_bytes)
+        try:
+            admission_policy = getattr(kvt, "v1_dram_cache_admission", None)
+        except Exception:
+            admission_policy = None
+        try:
+            max_group_fraction = getattr(
+                kvt, "v1_dram_cache_max_group_fraction", None
+            )
+        except Exception:
+            max_group_fraction = None
+        backend = V1HashCachedStorage(
+            backend,
+            capacity_bytes,
+            admission_policy=admission_policy,
+            max_group_fraction=max_group_fraction,
+        )
 
     return V1Storage(backend)

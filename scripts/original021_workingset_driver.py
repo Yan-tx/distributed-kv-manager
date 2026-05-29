@@ -44,6 +44,8 @@ def dkv_config(
     layer_stage_remote_to_local: bool,
     cross_layer_preload_raw: bool,
     serialize_format: str,
+    dram_cache_admission: str,
+    dram_cache_max_group_fraction: float,
 ) -> dict:
     kv = run_root / "kv"
     serialize_format = str(serialize_format or "raw").lower()
@@ -61,6 +63,8 @@ def dkv_config(
             "v1_prefetch_top_k": 10,
             "cache_mode": "none",
             "mem_cache_capacity_gb": 8,
+            "v1_dram_cache_admission": str(dram_cache_admission),
+            "v1_dram_cache_max_group_fraction": float(dram_cache_max_group_fraction),
             "kv_expire_time": 86400,
             "cleanup_interval": 3600,
             "crail_dir": str(kv / "crail_kvcache"),
@@ -116,6 +120,8 @@ def write_configs(args: argparse.Namespace) -> None:
                 layer_stage_remote_to_local=args.dkv_layer_stage_remote_to_local,
                 cross_layer_preload_raw=args.dkv_cross_layer_preload_raw,
                 serialize_format=args.dkv_serialize_format,
+                dram_cache_admission=args.dkv_dram_cache_admission,
+                dram_cache_max_group_fraction=args.dkv_dram_cache_max_group_fraction,
             ),
             ensure_ascii=False,
             indent=2,
@@ -526,6 +532,12 @@ def main() -> int:
     parser.add_argument("--dkv-layer-stage-remote-to-local", action="store_true")
     parser.add_argument("--dkv-cross-layer-preload-raw", action="store_true")
     parser.add_argument("--dkv-serialize-format", choices=["raw", "safetensors"], default="raw")
+    parser.add_argument(
+        "--dkv-dram-cache-admission",
+        choices=["always", "read_only", "scan_protect", "read_only_scan_protect"],
+        default="always",
+    )
+    parser.add_argument("--dkv-dram-cache-max-group-fraction", type=float, default=1.0)
     parser.add_argument("--disable-vllm-prefix-cache", action="store_true")
     args = parser.parse_args()
     if args.dkv_async_stage_workers is None:
