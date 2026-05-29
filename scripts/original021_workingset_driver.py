@@ -520,7 +520,6 @@ def main() -> int:
     parser.add_argument("--dkv-warmup-layers", type=int, default=28)
     parser.add_argument("--dkv-async-load-workers", type=int, default=2)
     parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
-    parser.add_argument("--dkv-append-offset-read-workers", type=int, default=1)
     parser.add_argument("--no-dkv-radix-append", action="store_true")
     parser.add_argument("--no-dkv-request-batch-io", action="store_true")
     parser.add_argument("--dkv-offset-batch-read", action="store_true")
