@@ -210,7 +210,6 @@ cd /workspace/repo
             f"export MOCK_ETCD_DB={run_root}/kv/mock_etcd.sqlite\n"
             "export DKV_TTFT_TRACE=1\n"
             "export DKV_REMOTE_WRITE_METRICS=1\n"
-            f"export DKV_APPEND_OFFSET_READ_WORKERS={args.dkv_append_offset_read_workers}\n"
         )
         cfg = run_root / "configs/dkv_allowed.json"
         kv_json = {

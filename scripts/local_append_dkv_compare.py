@@ -124,15 +124,7 @@ def _exec(name: str, command: str, *, detach: bool = False, timeout: int = 1200,
     return _run(cmd, timeout=timeout, check=check)
 
 
-def _start_server(
-    name: str,
-    service_log: str,
-    *,
-    max_model_len: int,
-    max_batched_tokens: int,
-    gpu_util: float,
-    append_offset_read_workers: int,
-) -> None:
+def _start_server(name: str, service_log: str, *, max_model_len: int, max_batched_tokens: int, gpu_util: float) -> None:
     _exec(name, "pkill -f 'vllm.entrypoints.openai.api_server' || true", timeout=60, check=False)
     kv = {
         "kv_connector": "DKVEngineConnectorV1",
@@ -149,7 +141,6 @@ export VLLM_USE_V1=1
 export DKV_AUTO_INJECT=0
 export DKV_TTFT_TRACE=1
 export DKV_RADIX_PROFILE=1
-export DKV_APPEND_OFFSET_READ_WORKERS={int(append_offset_read_workers)}
 export VLLM_NO_USAGE_STATS=1
 export VLLM_LOG_LEVEL=INFO
 export VLLM_LOGGING_LEVEL=INFO
@@ -338,28 +329,14 @@ def run_variant(
     try:
         _start_container(container, repo, Path(args.model_root), out_dir)
         _exec(container, "rm -rf /dkvtest/kvcache_v1 /dkvtest/kvcache /dkvtest/ssd_cache; rm -f /dkvtest/mock_etcd.sqlite /dkvtest/service.log", timeout=120)
-        _start_server(
-            container,
-            service_log,
-            max_model_len=args.max_model_len,
-            max_batched_tokens=args.max_batched_tokens,
-            gpu_util=args.gpu_util,
-            append_offset_read_workers=args.dkv_append_offset_read_workers,
-        )
+        _start_server(container, service_log, max_model_len=args.max_model_len, max_batched_tokens=args.max_batched_tokens, gpu_util=args.gpu_util)
         _wait_ready(container, args.ready_timeout_s)
         for prompt in prompts:
             rows["cold"].append(_stream_request(container, prompt, max_tokens=args.max_tokens, timeout_s=args.request_timeout_s))
         for prompt in prompts:
             rows["same"].append(_stream_request(container, prompt, max_tokens=args.max_tokens, timeout_s=args.request_timeout_s))
         _stop_server(container)
-        _start_server(
-            container,
-            service_log,
-            max_model_len=args.max_model_len,
-            max_batched_tokens=args.max_batched_tokens,
-            gpu_util=args.gpu_util,
-            append_offset_read_workers=args.dkv_append_offset_read_workers,
-        )
+        _start_server(container, service_log, max_model_len=args.max_model_len, max_batched_tokens=args.max_batched_tokens, gpu_util=args.gpu_util)
         _wait_ready(container, args.ready_timeout_s)
         for prompt in prompts:
             rows["restart"].append(_stream_request(container, prompt, max_tokens=args.max_tokens, timeout_s=args.request_timeout_s))
@@ -404,7 +381,6 @@ def main() -> int:
     parser.add_argument("--variants", default="base,opt")
     parser.add_argument("--dkv-async-load-workers", type=int, default=2)
     parser.add_argument("--dkv-async-stage-workers", type=int, default=None)
-    parser.add_argument("--dkv-append-offset-read-workers", type=int, default=8)
     args = parser.parse_args()
     if args.dkv_async_stage_workers is None:
         args.dkv_async_stage_workers = args.dkv_async_load_workers
