@@ -15,7 +15,6 @@ import threading
 import zlib
 import time
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -100,20 +99,6 @@ class RadixAppendStorage(AbstractStorage):
         self._batch_max_records = int(batch_max_records)
         self._batch_max_delay_ms = int(batch_max_delay_ms)
         self._layout = str(layout or "per_layer").lower()
-        self._offset_coalesce_max_gap_bytes = self._read_int_env(
-            "DKV_APPEND_OFFSET_COALESCE_MAX_GAP_BYTES", 1024 * 1024
-        )
-        self._offset_coalesce_max_extra_bytes = self._read_int_env(
-            "DKV_APPEND_OFFSET_COALESCE_MAX_EXTRA_BYTES", 1024 * 1024
-        )
-        self._offset_read_workers = max(
-            1, self._read_int_env("DKV_APPEND_OFFSET_READ_WORKERS", 4)
-        )
-        self._read_executor: Optional[ThreadPoolExecutor] = (
-            ThreadPoolExecutor(max_workers=self._offset_read_workers)
-            if self._offset_read_workers > 1
-            else None
-        )
         if self._layout not in ("per_hash", "per_layer"):
             logger.warning("未知的 layout=%s，回退到 per_layer", self._layout)
             self._layout = "per_layer"
@@ -133,16 +118,6 @@ class RadixAppendStorage(AbstractStorage):
                 target=self._writer_loop, name="radix-append-writer", daemon=True
             )
             self._writer_thread.start()
-
-    @staticmethod
-    def _read_int_env(name: str, default: int) -> int:
-        raw = os.getenv(name)
-        if raw is None or raw == "":
-            return int(default)
-        try:
-            return int(raw)
-        except Exception:
-            return int(default)
 
     @staticmethod
     def _extract_layer_index(file_path: str) -> Optional[int]:
@@ -505,80 +480,6 @@ class RadixAppendStorage(AbstractStorage):
             pass
         return data
 
-    def _coalesce_offset_items(
-        self, items: list[tuple[int, int, int]]
-    ) -> list[list[tuple[int, int, int]]]:
-        if not items:
-            return []
-        max_gap = max(0, int(self._offset_coalesce_max_gap_bytes))
-        max_extra = max(0, int(self._offset_coalesce_max_extra_bytes))
-        groups: list[list[tuple[int, int, int]]] = []
-        current: list[tuple[int, int, int]] = []
-        start = 0
-        end = 0
-        payload = 0
-
-        for idx, offset, size in items:
-            item_start = int(offset)
-            item_end = item_start + int(size)
-            if not current:
-                current = [(idx, item_start, int(size))]
-                start = item_start
-                end = item_end
-                payload = int(size)
-                continue
-
-            gap = max(0, item_start - end)
-            next_end = max(end, item_end)
-            next_payload = payload + int(size)
-            next_extra = (next_end - start) - next_payload
-            if gap <= max_gap and next_extra <= max_extra:
-                current.append((idx, item_start, int(size)))
-                end = next_end
-                payload = next_payload
-                continue
-
-            groups.append(current)
-            current = [(idx, item_start, int(size))]
-            start = item_start
-            end = item_end
-            payload = int(size)
-
-        if current:
-            groups.append(current)
-        return groups
-
-    def _read_offset_items(
-        self,
-        data_file: str,
-        items: list[tuple[int, int, int]],
-    ) -> list[tuple[int, bytes]]:
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return []
-        out: list[tuple[int, bytes]] = []
-        items.sort(key=lambda x: x[1])
-        with state.lock:
-            for group in self._coalesce_offset_items(items):
-                group_start = group[0][1]
-                group_end = max(offset + size for _idx, offset, size in group)
-                span = group_end - group_start
-                try:
-                    state.handle.seek(group_start)
-                    block = state.handle.read(span)
-                except Exception:
-                    continue
-                if len(block) != span:
-                    continue
-                for idx, offset, size in group:
-                    begin = offset - group_start
-                    end = begin + size
-                    data = block[begin:end]
-                    if len(data) != size:
-                        continue
-                    out.append((idx, data))
-        return out
-
     def download_by_offset_batch(
         self, specs: list[tuple[str, int, int]]
     ) -> list[Optional[bytes]]:
@@ -593,23 +494,21 @@ class RadixAppendStorage(AbstractStorage):
             data_file = self._get_data_file(file_path)
             grouped.setdefault(data_file, []).append((idx, int(offset), int(size)))
 
-        if self._read_executor is not None and len(grouped) > 1:
-            futures = [
-                self._read_executor.submit(self._read_offset_items, data_file, items)
-                for data_file, items in grouped.items()
-            ]
-            for future in futures:
-                try:
-                    pairs = future.result()
-                except Exception:
-                    pairs = []
-                for idx, data in pairs:
-                    results[idx] = data
-            return results
-
         for data_file, items in grouped.items():
-            for idx, data in self._read_offset_items(data_file, items):
-                results[idx] = data
+            state = self._get_state(data_file, create=False)
+            if state is None:
+                continue
+            items.sort(key=lambda x: x[1])
+            with state.lock:
+                for idx, offset, size in items:
+                    try:
+                        state.handle.seek(offset)
+                        data = state.handle.read(size)
+                    except Exception:
+                        continue
+                    if len(data) != size:
+                        continue
+                    results[idx] = data
         return results
 
     def _writer_loop(self) -> None:
@@ -777,12 +676,6 @@ class RadixAppendStorage(AbstractStorage):
         return unpack_kv_local_v0(data)
 
     def close(self) -> None:
-        if self._read_executor is not None:
-            try:
-                self._read_executor.shutdown(wait=True)
-            except Exception:
-                pass
-            self._read_executor = None
         if self._async_writes and self._writer_thread is not None:
             with self._queue_cv:
                 self._stop_writer = True
