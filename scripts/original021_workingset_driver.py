@@ -46,6 +46,8 @@ def dkv_config(
     serialize_format: str,
     dram_cache_admission: str,
     dram_cache_max_group_fraction: float,
+    radix_store_intermediate: bool,
+    radix_store_every_n_chunks: int,
 ) -> dict:
     kv = run_root / "kv"
     serialize_format = str(serialize_format or "raw").lower()
@@ -85,6 +87,8 @@ def dkv_config(
             "radix_chunk_min_tokens": 256,
             "radix_chunk_max_tokens": 256,
             "radix_chunk_boundary_detect": "token_id",
+            "radix_store_intermediate": bool(radix_store_intermediate),
+            "radix_store_every_n_chunks": int(radix_store_every_n_chunks),
             "radix_append_storage": bool(radix_append),
             "radix_append_layout": "per_layer",
             "radix_append_async": True,
@@ -122,6 +126,8 @@ def write_configs(args: argparse.Namespace) -> None:
                 serialize_format=args.dkv_serialize_format,
                 dram_cache_admission=args.dkv_dram_cache_admission,
                 dram_cache_max_group_fraction=args.dkv_dram_cache_max_group_fraction,
+                radix_store_intermediate=not args.no_dkv_radix_store_intermediate,
+                radix_store_every_n_chunks=args.dkv_radix_store_every_n_chunks,
             ),
             ensure_ascii=False,
             indent=2,
@@ -538,6 +544,8 @@ def main() -> int:
         default="always",
     )
     parser.add_argument("--dkv-dram-cache-max-group-fraction", type=float, default=1.0)
+    parser.add_argument("--no-dkv-radix-store-intermediate", action="store_true")
+    parser.add_argument("--dkv-radix-store-every-n-chunks", type=int, default=8)
     parser.add_argument("--disable-vllm-prefix-cache", action="store_true")
     args = parser.parse_args()
     if args.dkv_async_stage_workers is None:
