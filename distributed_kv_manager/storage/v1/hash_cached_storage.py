@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections import OrderedDict
@@ -8,6 +9,8 @@ from typing import Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+
+logger = logging.getLogger(__name__)
 
 
 class V1HashDRAMCache:
@@ -228,12 +231,59 @@ class V1HashCachedStorage(AbstractStorage):
             admission_policy=admission_policy,
             max_group_fraction=max_group_fraction,
         )
+        try:
+            self._log_every = max(
+                0, int(os.getenv("DKV_V1_DRAM_CACHE_LOG_EVERY", "0"))
+            )
+        except Exception:
+            self._log_every = 0
+        self._ops_since_log = 0
+
+    def _maybe_log_cache_stats(self, op: str) -> None:
+        if self._log_every <= 0:
+            return
+        self._ops_since_log += 1
+        if self._ops_since_log < self._log_every:
+            return
+        self._ops_since_log = 0
+        stats = self.cache_stats()
+        hits = int(stats.get("hits", 0))
+        misses = int(stats.get("misses", 0))
+        total = hits + misses
+        hit_rate = (hits / total) if total else 0.0
+        message = (
+            "[dkv_dram_cache] op=%s hits=%d misses=%d hit_rate=%.6f "
+            "size_bytes=%s capacity_bytes=%s groups=%s admitted=%s "
+            "admitted_bytes=%s write_bypass=%s scan_bypass=%s "
+            "oversize_bypass=%s evicted_groups=%s evicted_bytes=%s "
+            "policy=%s"
+            % (
+                op,
+                hits,
+                misses,
+                hit_rate,
+                stats.get("size_bytes"),
+                stats.get("capacity_bytes"),
+                stats.get("groups"),
+                stats.get("admitted"),
+                stats.get("admitted_bytes"),
+                stats.get("write_bypass"),
+                stats.get("scan_bypass"),
+                stats.get("oversize_bypass"),
+                stats.get("evicted_groups"),
+                stats.get("evicted_bytes"),
+                stats.get("admission_policy"),
+            )
+        )
+        logger.info(message)
+        print(message, flush=True)
 
     # ----- 基本 IO -----
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         ok = self._backend.upload(file_path, data)
         if ok:
             self._cache.put(file_path, data, source="write")
+            self._maybe_log_cache_stats("upload")
         return ok
 
     def upload_with_info(
@@ -252,6 +302,7 @@ class V1HashCachedStorage(AbstractStorage):
                     info = info_fn(file_path)
         if ok:
             self._cache.put(file_path, data, source="write")
+            self._maybe_log_cache_stats("upload_with_info")
         return info
 
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
@@ -261,6 +312,7 @@ class V1HashCachedStorage(AbstractStorage):
         data = self._backend.download(file_path)
         if data is not None:
             self._cache.put(file_path, data, source="read")
+        self._maybe_log_cache_stats("download")
         return data
 
     def exists(self, file_path: str) -> bool:  # type: ignore[override]
@@ -284,6 +336,7 @@ class V1HashCachedStorage(AbstractStorage):
         data = download_fn(file_path, offset, size)
         if data is not None:
             self._cache.put(file_path, data, source="read")
+        self._maybe_log_cache_stats("download_by_offset")
         return data
 
     def download_by_offset_batch(
@@ -317,6 +370,7 @@ class V1HashCachedStorage(AbstractStorage):
                 if data is not None:
                     self._cache.put(path, data, source="read")
                 results[idx] = data
+        self._maybe_log_cache_stats("download_by_offset_batch")
         return results
 
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
@@ -329,6 +383,7 @@ class V1HashCachedStorage(AbstractStorage):
         for (path, data), ok in zip(items, results):
             if ok:
                 self._cache.put(path, data, source="write")
+        self._maybe_log_cache_stats("upload_batch")
         return results
 
     def upload_batch_with_info(
@@ -343,6 +398,7 @@ class V1HashCachedStorage(AbstractStorage):
         for (path, data), info in zip(items, results):
             if info is not None:
                 self._cache.put(path, data, source="write")
+        self._maybe_log_cache_stats("upload_batch_with_info")
         return results
 
     def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
@@ -372,6 +428,7 @@ class V1HashCachedStorage(AbstractStorage):
             if data is not None:
                 self._cache.put(path, data, source="read")
             outs[idx] = data
+        self._maybe_log_cache_stats("download_batch")
         return outs
 
     def cache_stats(self) -> dict[str, int | str]:

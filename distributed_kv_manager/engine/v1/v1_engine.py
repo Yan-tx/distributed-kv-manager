@@ -1043,6 +1043,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     return 0, False
 
                 logger.info("External Cache Hit!")
+                self._requests[req_id] = request
+                self._requests_need_load[req_id] = request
                 _ttft_log(
                     "get_num_new_matched_tokens",
                     req=req_id,
@@ -1091,6 +1093,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
                 )
                 return 0, False
+            self._requests[req_id] = request
+            self._requests_need_load[req_id] = request
             _ttft_log(
                 "get_num_new_matched_tokens",
                 req=req_id,
@@ -1138,13 +1142,138 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if req_id and block_ids:
             self._merge_block_ids(req_id, block_ids)
         if int(num_external_tokens or 0) > 0:
-            self._requests_need_load[getattr(request, "request_id", "")] = request
+            if req_id:
+                self._requests_need_load[req_id] = request
         return
+
+    def _add_full_load_request(
+        self,
+        meta: _V1Metadata,
+        *,
+        req_id: str,
+        raw_tokens: list[int],
+        mm_hashes: list[str],
+        block_ids: list[int],
+        num_tokens_to_check: int,
+    ) -> bool:
+        if not req_id or num_tokens_to_check <= 0 or not block_ids:
+            return False
+        available_tokens = max(0, len(block_ids) * int(self._block_size))
+        if available_tokens < num_tokens_to_check:
+            _ttft_log(
+                "defer_load_metadata",
+                req=req_id,
+                mode="full",
+                reason="insufficient_blocks",
+                needed=num_tokens_to_check,
+                available=available_tokens,
+            )
+            return False
+        aligned_tokens = raw_tokens[:num_tokens_to_check]
+        meta.add_request(
+            req_id=req_id,
+            token_ids=aligned_tokens,
+            block_ids=block_ids,
+            block_size=self._block_size,
+            is_store=False,
+            mm_hashes=mm_hashes,
+        )
+        return True
+
+    def _add_radix_load_request(
+        self,
+        meta: _V1Metadata,
+        *,
+        req_id: str,
+        raw_tokens: list[int],
+        mm_hashes: list[str],
+        block_ids: list[int],
+        match: _RadixMatch,
+        available_tokens: int,
+    ) -> bool:
+        if (
+            not req_id
+            or not block_ids
+            or match.matched_tokens <= 0
+            or not match.matched_hash
+        ):
+            return False
+        if available_tokens <= 0:
+            available_tokens = max(0, len(block_ids) * int(self._block_size))
+        if available_tokens <= 0:
+            _ttft_log(
+                "defer_load_metadata",
+                req=req_id,
+                mode="radix",
+                reason="no_blocks",
+                matched=match.matched_tokens,
+            )
+            return False
+        if self._radix_chunked_storage:
+            aligned_ranges = self._radix_build_aligned_ranges(match)
+            load_ranges: list[tuple[int, int, str]] = []
+            for idx, start, end, h in aligned_ranges:
+                if idx > match.matched_index:
+                    break
+                if end > match.matched_tokens:
+                    break
+                if end > available_tokens:
+                    break
+                if end <= start:
+                    continue
+                load_ranges.append((start, end, h))
+            if not load_ranges:
+                _ttft_log(
+                    "defer_load_metadata",
+                    req=req_id,
+                    mode="radix",
+                    reason="no_aligned_ranges",
+                    matched=match.matched_tokens,
+                    available=available_tokens,
+                )
+                return False
+            load_end = load_ranges[-1][1]
+            folder_abs = os.path.join(self._storage_path, load_ranges[-1][2])
+            meta.add_request(
+                req_id=req_id,
+                token_ids=raw_tokens[:load_end],
+                block_ids=block_ids,
+                block_size=self._block_size,
+                is_store=False,
+                mm_hashes=mm_hashes,
+                folder_abs=folder_abs,
+                radix_chunk_ranges=load_ranges,
+            )
+            return True
+
+        matched_tokens = _align_to_block_size(match.matched_tokens, self._block_size)
+        if matched_tokens <= 0 or available_tokens < matched_tokens:
+            _ttft_log(
+                "defer_load_metadata",
+                req=req_id,
+                mode="radix_full",
+                reason="insufficient_blocks",
+                matched=matched_tokens,
+                available=available_tokens,
+            )
+            return False
+        folder_abs = os.path.join(self._storage_path, match.matched_hash)
+        meta.add_request(
+            req_id=req_id,
+            token_ids=raw_tokens[:matched_tokens],
+            block_ids=block_ids,
+            block_size=self._block_size,
+            is_store=False,
+            mm_hashes=mm_hashes,
+            folder_abs=folder_abs,
+        )
+        return True
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         trace_start = time.perf_counter()
         meta = _V1Metadata()
         processed_req_ids: set[str] = set()
+        emitted_load_req_ids: set[str] = set()
 
         # 新调度请求
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
@@ -1168,7 +1297,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 scheduled_tokens = _align_to_block_size(
                     scheduled_tokens, self._block_size
                 )
-            available_tokens = max(0, len(block_ids) * int(self._block_size))
+            block_capacity_tokens = max(0, len(block_ids) * int(self._block_size))
+            available_tokens = block_capacity_tokens
             if scheduled_tokens > 0:
                 available_tokens = min(available_tokens, scheduled_tokens)
 
@@ -1179,21 +1309,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if num_tokens_to_check <= 0:
                     continue
                 aligned_tokens = raw_tokens[:num_tokens_to_check]
-                if getattr(new_req, "req_id", None) in self._requests_need_load:
+                if req_id in self._requests_need_load:
                     logger.info(
                         "[v1_engine] build_connector_meta: new_req=%s -> LOAD",
-                        getattr(new_req, "req_id", None),
+                        req_id,
                     )
-                    if num_tokens_to_check > 0:
-                        self._mark_store_prefix_emitted(req_id, num_tokens_to_check)
-                    meta.add_request(
+                    if self._add_full_load_request(
+                        meta,
                         req_id=req_id,
-                        token_ids=aligned_tokens,
-                        block_ids=block_ids,
-                        block_size=self._block_size,
-                        is_store=False,
+                        raw_tokens=raw_tokens,
                         mm_hashes=mm_hashes,
-                    )
+                        block_ids=block_ids,
+                        num_tokens_to_check=num_tokens_to_check,
+                    ):
+                        emitted_load_req_ids.add(req_id)
+                        self._mark_store_prefix_emitted(req_id, num_tokens_to_check)
                 else:
                     folder = self._generate_foldername_debug(
                         torch.tensor(aligned_tokens),
@@ -1287,43 +1417,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         req_id,
                         match.matched_tokens,
                     )
-                    if self._radix_chunked_storage and aligned_ranges:
-                        load_ranges: list[tuple[int, int, str]] = []
-                        for idx, start, end, h in aligned_ranges:
-                            if idx > match.matched_index:
-                                break
-                            if available_tokens and end > available_tokens:
-                                break
-                            if end <= start:
-                                continue
-                            load_ranges.append((start, end, h))
-                        if load_ranges:
-                            folder_abs = os.path.join(
-                                self._storage_path, match.matched_hash
-                            )
-                            meta.add_request(
-                                req_id=req_id,
-                                token_ids=raw_tokens[: match.matched_tokens],
-                                block_ids=block_ids,
-                                block_size=self._block_size,
-                                is_store=False,
-                                mm_hashes=mm_hashes,
-                                folder_abs=folder_abs,
-                                radix_chunk_ranges=load_ranges,
-                            )
-                    else:
-                        folder_abs = os.path.join(
-                            self._storage_path, match.matched_hash
-                        )
-                        meta.add_request(
-                            req_id=req_id,
-                            token_ids=raw_tokens[: match.matched_tokens],
-                            block_ids=block_ids,
-                            block_size=self._block_size,
-                            is_store=False,
-                            mm_hashes=mm_hashes,
-                            folder_abs=folder_abs,
-                        )
+                    if self._add_radix_load_request(
+                        meta,
+                        req_id=req_id,
+                        raw_tokens=raw_tokens,
+                        mm_hashes=mm_hashes,
+                        block_ids=block_ids,
+                        match=match,
+                        available_tokens=block_capacity_tokens,
+                    ):
+                        emitted_load_req_ids.add(req_id)
 
             store_prefixes = self._radix_select_store_prefixes(match)
             if store_prefixes:
@@ -1394,7 +1497,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             except Exception:
                 pass
             is_resumed = resumed[i] if i < len(resumed) else False
-            if is_resumed and req_id in self._requests_need_load:
+            if req_id in self._requests_need_load:
                 request = self._requests_need_load[req_id]
                 total_tokens = int(
                     (num_computed[i] if i < len(num_computed) else 0)
@@ -1416,14 +1519,45 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     getattr(f, "identifier", "")
                     for f in (getattr(request, "mm_features", []) or [])
                 ]
-                meta.add_request(
-                    req_id=req_id,
-                    token_ids=token_ids,
-                    block_ids=block_ids,
-                    block_size=self._block_size,
-                    is_store=False,
-                    mm_hashes=mm_hashes,
-                )
+                if self._radix_enable:
+                    request_prompt_tokens = self._get_prompt_token_ids(request)
+                    raw_tokens = request_prompt_tokens[
+                        : max(0, len(request_prompt_tokens) - 1)
+                    ]
+                    if not mm_hashes:
+                        mm_hashes = self._get_mm_hashes(request)
+                    match = self._radix_matches.get(req_id)
+                    if match is None:
+                        match = self._radix_match_prefix(raw_tokens, mm_hashes)
+                        self._radix_matches[req_id] = match
+                    available_tokens = max(0, len(block_ids) * int(self._block_size))
+                    if self._add_radix_load_request(
+                        meta,
+                        req_id=req_id,
+                        raw_tokens=raw_tokens,
+                        mm_hashes=mm_hashes,
+                        block_ids=block_ids,
+                        match=match,
+                        available_tokens=available_tokens,
+                    ):
+                        emitted_load_req_ids.add(req_id)
+                else:
+                    request_prompt_tokens = self._get_prompt_token_ids(request)
+                    raw_tokens = request_prompt_tokens[
+                        : max(0, len(request_prompt_tokens) - 1)
+                    ]
+                    num_tokens_to_check = _align_to_block_size(
+                        len(raw_tokens), self._block_size
+                    )
+                    if self._add_full_load_request(
+                        meta,
+                        req_id=req_id,
+                        raw_tokens=raw_tokens,
+                        mm_hashes=mm_hashes,
+                        block_ids=block_ids,
+                        num_tokens_to_check=num_tokens_to_check,
+                    ):
+                        emitted_load_req_ids.add(req_id)
 
             if (
                 req_id not in processed_req_ids
@@ -1590,7 +1724,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         )
                         self._mark_store_prefix_emitted(req_id, end_idx)
 
-        self._requests_need_load.clear()
+        for req_id in emitted_load_req_ids:
+            self._requests_need_load.pop(req_id, None)
         try:
             load_reqs = sum(1 for req in meta.requests if not req.is_store)
             store_reqs = sum(1 for req in meta.requests if req.is_store)
