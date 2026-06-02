@@ -172,6 +172,52 @@ class V1MetadataClient:
         )
         self._set_cached_hash_exists(folder_abs, True)
 
+    def mark_hash_writing(
+        self,
+        folder_abs: str,
+        num_tokens: int,
+        file_size: int = 0,
+        capsule_id: Optional[str] = None,
+        frontier_version: int = 0,
+    ) -> None:
+        now = int(time.time())
+        expire = int(self._default_expire or 0)
+        session_id = b"v1_external_kv__"
+        layer_id = 0
+        token_idx = str(int(num_tokens))
+        # Write the sideband state first. A reader that observes the metadata
+        # must not see a missing state and treat this hash as backward-compatible
+        # FULL_READY while the payload is still being written.
+        self.put_frontier_state(
+            folder_abs,
+            {
+                "readiness": "WRITING",
+                "capsule_id": None if capsule_id is None else str(capsule_id),
+                "frontier_version": int(frontier_version),
+                "num_tokens": int(num_tokens),
+                "file_size": int(file_size),
+                "updated_at": now,
+            },
+        )
+        meta = KVMetadata(
+            session_id=session_id,
+            layer_id=layer_id,
+            token_idx=token_idx,
+            file_path=folder_abs,
+            file_size=int(file_size),
+            create_time=now,
+            last_access=now,
+            expire_time=expire,
+            replica_locations=[b"", b"", b""],
+            status=1,
+            schema_version=1,
+            ext_flags=0,
+            ext_data=b"",
+            ext_data_len=0,
+        )
+        self.put_metadata(meta)
+        self._set_cached_hash_exists(folder_abs, True)
+
     def put_frontier_state(self, folder_abs: str, state: dict[str, Any]) -> None:
         try:
             self.put_raw(self._frontier_state_key(folder_abs), self._encode_json(state))

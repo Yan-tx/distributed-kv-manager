@@ -228,6 +228,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
         self._request_store_target_tokens: dict[str, int] = {}
+        self._writing_meta_marked: set[str] = set()
+        self._writing_meta_lock = threading.Lock()
+        self._async_store_pending_req_ids: set[str] = set()
+        self._async_store_finished_req_ids: set[str] = set()
+        self._async_store_cleanup_req_ids: set[str] = set()
+        self._async_store_lock = threading.Lock()
+        self._async_store_finalizer_lock = threading.Lock()
+        self._async_store_finalizer_thread: Optional[threading.Thread] = None
         self._requests: dict[str, Any] = {}
         self._request_block_ids: dict[str, list[int]] = {}
 
@@ -609,6 +617,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._save_coalesce_ms = max(
             0, self._get_int_config("v1_save_coalesce_ms", 2)
         )
+        self._async_store_publish = bool(
+            self._get_kv_transfer_value("v1_async_store_publish", False)
+        )
         self._pending_write_shards = [
             {} for _ in range(self._save_flush_shards)
         ]
@@ -655,7 +666,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             else None
         )
         logger.info(
-            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s save_flush_shards=%s save_flush_workers=%s save_sync_front_layers=%s",
+            "[v1_engine] async config: load_workers=%s stage_workers=%s save_workers=%s layer_split_front=%s layer_pipeline_back_m=%s stage_remote_to_local=%s warmup_layers=%s defer_save_commit=%s save_coalesce_ms=%s save_flush_shards=%s save_flush_workers=%s save_sync_front_layers=%s async_store_publish=%s",
             self._async_load_workers,
             self._async_stage_workers,
             self._async_save_workers,
@@ -668,6 +679,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._save_flush_shards,
             self._save_flush_workers,
             self._save_sync_front_layers,
+            self._async_store_publish,
         )
         logger.info(
             "[v1_engine] metadata_batch_probe=%s cross_layer_batch_load=%s cross_layer_preload_raw=%s pinned_cpu_save=%s offset_meta_legacy_write=%s offset_manifest=%s offset_batch_read=%s",
@@ -916,6 +928,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._flush_storage_writes()
             self._finalize_pending_meta()
             return
+        if self._async_store_publish:
+            self._poll_async_store_completion(block=False)
+            _ttft_log("wait_for_save_defer_store_publish")
+            return
         while True:
             with self._futures_lock:
                 futures = list(self._save_futures)
@@ -938,8 +954,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
-        # TODO: 若维护异步 load/store 任务，可在此返回按层/按请求完成的集合供调度侧消费
-        return None, None
+        if not self._async_store_publish:
+            return None, None
+        self._poll_async_store_completion(block=False)
+        with self._async_store_lock:
+            ready = set(self._async_store_finished_req_ids)
+            if finished_req_ids:
+                ready &= set(finished_req_ids) | set(self._async_store_cleanup_req_ids)
+            ready &= set(self._async_store_cleanup_req_ids)
+            self._async_store_finished_req_ids.difference_update(ready)
+            self._async_store_cleanup_req_ids.difference_update(ready)
+        for req_id in ready:
+            self._cleanup_request_state(req_id)
+        if ready:
+            _ttft_log("async_store_get_finished", reqs=",".join(sorted(ready)))
+        return ready, set()
 
     def take_events(self) -> list[Any]:
         return []
@@ -1747,26 +1776,114 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         request: Any,
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
-        if self.role != KVConnectorRole.WORKER:
-            return False, None
         try:
             req_id = self._get_req_id(request)
         except Exception:
             req_id = ""
         if req_id:
-            if self._radix_buffered_writes:
-                self._flush_buffered_writes(req_id)
-            self._flush_storage_writes()
-            self._requests_need_load.pop(req_id, None)
-            self._requests.pop(req_id, None)
-            self._request_block_ids.pop(req_id, None)
-            self._radix_matches.pop(req_id, None)
-            self._request_store_emitted_tokens.pop(req_id, None)
-            self._request_store_target_tokens.pop(req_id, None)
+            if self._async_store_publish:
+                self._poll_async_store_completion(block=False)
+                with self._async_store_lock:
+                    pending = req_id in self._async_store_pending_req_ids
+                    finished = req_id in self._async_store_finished_req_ids
+                    if pending and not finished:
+                        self._async_store_cleanup_req_ids.add(req_id)
+                if pending and not finished:
+                    self._ensure_async_store_finalizer()
+                    _ttft_log("request_finished_defer_free", req=req_id)
+                    return True, None
+            self._cleanup_request_state(req_id)
         self._finalize_pending_meta()
         return False, None
 
     # ---------------- helpers ----------------
+
+    def _cleanup_request_state(self, req_id: str) -> None:
+        if not req_id:
+            return
+        if self._radix_buffered_writes:
+            self._flush_buffered_writes(req_id)
+        self._requests_need_load.pop(req_id, None)
+        self._requests.pop(req_id, None)
+        self._request_block_ids.pop(req_id, None)
+        self._radix_matches.pop(req_id, None)
+        self._request_store_emitted_tokens.pop(req_id, None)
+        self._request_store_target_tokens.pop(req_id, None)
+        if self._async_store_publish:
+            with self._async_store_lock:
+                self._async_store_pending_req_ids.discard(req_id)
+                self._async_store_finished_req_ids.discard(req_id)
+                self._async_store_cleanup_req_ids.discard(req_id)
+
+    def _ensure_async_store_finalizer(self) -> None:
+        if not self._async_store_publish:
+            return
+        with self._async_store_finalizer_lock:
+            thread = self._async_store_finalizer_thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._async_store_finalizer_loop,
+                name="dkv-async-store-finalizer",
+                daemon=True,
+            )
+            self._async_store_finalizer_thread = thread
+            thread.start()
+
+    def _async_store_finalizer_loop(self) -> None:
+        try:
+            while True:
+                with self._async_store_lock:
+                    has_pending = bool(self._async_store_pending_req_ids)
+                if not has_pending:
+                    return
+                if self._poll_async_store_completion(block=True):
+                    continue
+                time.sleep(0.01)
+        finally:
+            with self._async_store_finalizer_lock:
+                if self._async_store_finalizer_thread is threading.current_thread():
+                    self._async_store_finalizer_thread = None
+
+    def _poll_async_store_completion(self, block: bool = False) -> bool:
+        if not self._async_store_publish:
+            return True
+        with self._async_store_lock:
+            pending_req_ids = set(self._async_store_pending_req_ids)
+        if not pending_req_ids:
+            return True
+
+        while True:
+            with self._futures_lock:
+                futures = list(self._save_futures)
+            if not futures:
+                all_done = True
+            else:
+                all_done = all(getattr(f, "done", lambda: True)() for f in futures)
+            if all_done or not block:
+                break
+            time.sleep(0.01)
+        if not all_done:
+            return False
+
+        with self._futures_lock:
+            futures = list(self._save_futures)
+            self._save_futures.clear()
+        for f in futures:
+            try:
+                f.result()
+            except Exception as exc:
+                logger.warning("[v1_engine] async store failed: err=%s", exc)
+        self._flush_pending_write_tasks()
+        self._flush_storage_writes()
+        self._finalize_pending_meta()
+        with self._async_store_lock:
+            finished = set(self._async_store_pending_req_ids)
+            self._async_store_pending_req_ids.clear()
+            self._async_store_finished_req_ids.update(finished)
+        if finished:
+            _ttft_log("async_store_ready", reqs=",".join(sorted(finished)))
+        return True
 
     def _get_config_path(self, vllm_config: Any) -> Optional[str]:
         try:
@@ -2606,6 +2723,26 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if not ok:
                 entry.failed = True
 
+    def _mark_hash_writing_once(self, folder_abs: str, num_tokens: int) -> None:
+        if (
+            not self._async_store_publish
+            or self._v1_meta is None
+            or not folder_abs
+        ):
+            return
+        with self._writing_meta_lock:
+            if folder_abs in self._writing_meta_marked:
+                return
+            self._writing_meta_marked.add(folder_abs)
+        try:
+            self._v1_meta.mark_hash_writing(
+                folder_abs,
+                num_tokens=int(num_tokens or 0),
+                file_size=0,
+            )
+        except Exception:
+            return
+
     def _buffer_radix_write(
         self,
         req_id: str,
@@ -2774,6 +2911,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     num_tokens=entry.num_tokens,
                     file_size=entry.total_size,
                 )
+                with self._writing_meta_lock:
+                    self._writing_meta_marked.discard(folder_abs)
             except Exception:
                 continue
 
@@ -3884,6 +4023,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def _enqueue_write_tasks(self, tasks: list[_LayerWritePlan]) -> None:
         if not tasks:
             return
+        if self._async_store_publish:
+            req_ids = {
+                str(getattr(task.req, "req_id", "") or "")
+                for task in tasks
+                if str(getattr(task.req, "req_id", "") or "")
+            }
+            if req_ids:
+                with self._async_store_lock:
+                    self._async_store_pending_req_ids.update(req_ids)
         grouped: dict[int, list[_LayerWritePlan]] = {}
         for task in tasks:
             grouped.setdefault(self._write_shard_id(task.rel_path), []).append(task)
@@ -4002,6 +4150,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             num_tokens = 0
         if self._reserve_write_progress(rel_path, num_tokens):
             return None
+        self._mark_hash_writing_once(folder_abs, num_tokens)
         return _LayerWritePlan(
             rel_path=rel_path,
             folder_abs=folder_abs,

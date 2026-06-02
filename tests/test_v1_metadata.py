@@ -88,6 +88,26 @@ def test_mark_hash_stored_writes_frontier_sideband():
     assert state["num_tokens"] == 128
 
 
+def test_mark_hash_writing_can_transition_to_ready():
+    manager = _FakeManager({})
+    client = V1MetadataClient(manager, default_expire=0)
+
+    client.mark_hash_writing("/cache/h1", num_tokens=128)
+
+    writing = client.get_frontier_state("/cache/h1")
+    assert writing is not None
+    assert writing["readiness"] == "WRITING"
+    assert writing["num_tokens"] == 128
+    assert client.hash_exists("/cache/h1")
+
+    client.mark_hash_stored("/cache/h1", num_tokens=128, file_size=4096)
+
+    ready = client.get_frontier_state("/cache/h1")
+    assert ready is not None
+    assert ready["readiness"] == "FULL_READY"
+    assert ready["file_size"] == 4096
+
+
 def test_prefix_capsule_and_frontier_stats_sidebands_roundtrip():
     manager = _FakeManager({})
     client = V1MetadataClient(manager, default_expire=0)
