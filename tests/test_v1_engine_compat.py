@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import threading
 import sys
 import tempfile
 
@@ -127,6 +128,47 @@ def test_frontier_exists_requires_enough_tokens():
     assert core._frontier_exists("/tmp/hash")
     assert core._frontier_exists("/tmp/hash", min_tokens=8)
     assert not core._frontier_exists("/tmp/hash", min_tokens=16)
+
+
+def test_async_store_planned_request_does_not_finish_before_write_started():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    core._async_store_publish = True
+    core._async_store_lock = threading.Lock()
+    core._async_store_pending_req_ids = set()
+    core._async_store_started_req_ids = set()
+    core._async_store_finished_req_ids = set()
+    core._async_store_cleanup_req_ids = set()
+    core._mark_async_store_pending({"req1"})
+
+    assert core._poll_async_store_completion(block=False) is False
+    assert core._async_store_pending_req_ids == {"req1"}
+    assert core._async_store_finished_req_ids == set()
+
+
+def test_async_store_started_request_can_publish_ready():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    core._async_store_publish = True
+    core._async_store_lock = threading.Lock()
+    core._futures_lock = threading.Lock()
+    core._save_futures = []
+    core._async_store_pending_req_ids = set()
+    core._async_store_started_req_ids = set()
+    core._async_store_finished_req_ids = set()
+    core._async_store_cleanup_req_ids = set()
+    core._flush_pending_write_tasks = lambda: None
+    core._flush_storage_writes = lambda: None
+    core._finalize_pending_meta = lambda: None
+    core._mark_async_store_pending({"req1"})
+    core._mark_async_store_started({"req1"})
+
+    assert core._poll_async_store_completion(block=False) is True
+    assert core._async_store_pending_req_ids == set()
+    assert core._async_store_started_req_ids == set()
+    assert core._async_store_finished_req_ids == {"req1"}
 
 
 def test_finalize_loaded_kv_uses_suffix_for_partial_external_load():

@@ -228,9 +228,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._write_committed_tokens: dict[str, int] = {}
         self._request_store_emitted_tokens: dict[str, int] = {}
         self._request_store_target_tokens: dict[str, int] = {}
+        self._pending_store_reqs: dict[tuple[Any, ...], _ReqMeta] = {}
+        self._pending_store_lock = threading.Lock()
         self._writing_meta_marked: set[str] = set()
         self._writing_meta_lock = threading.Lock()
         self._async_store_pending_req_ids: set[str] = set()
+        self._async_store_started_req_ids: set[str] = set()
         self._async_store_finished_req_ids: set[str] = set()
         self._async_store_cleanup_req_ids: set[str] = set()
         self._async_store_lock = threading.Lock()
@@ -692,6 +695,84 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._offset_batch_read,
         )
 
+    def _clean_req_ids(self, req_ids: set[str]) -> set[str]:
+        return {str(req_id) for req_id in req_ids if str(req_id)}
+
+    def _mark_async_store_pending(self, req_ids: set[str]) -> None:
+        if not self._async_store_publish or not req_ids:
+            return
+        cleaned = self._clean_req_ids(req_ids)
+        if not cleaned:
+            return
+        with self._async_store_lock:
+            self._async_store_pending_req_ids.update(cleaned)
+        _ttft_log("async_store_pending", reqs=",".join(sorted(cleaned)))
+
+    def _mark_async_store_started(self, req_ids: set[str]) -> None:
+        if not self._async_store_publish or not req_ids:
+            return
+        cleaned = self._clean_req_ids(req_ids)
+        if not cleaned:
+            return
+        with self._async_store_lock:
+            self._async_store_pending_req_ids.update(cleaned)
+            self._async_store_started_req_ids.update(cleaned)
+        _ttft_log("async_store_started", reqs=",".join(sorted(cleaned)))
+
+    def _store_req_key(self, req: Any) -> tuple[Any, ...]:
+        ranges = tuple(getattr(req, "radix_chunk_ranges", None) or ())
+        folder_abs = str(getattr(req, "folder_abs", None) or "")
+        try:
+            token_count = int(getattr(req, "token_ids", torch.empty(0)).numel())
+        except Exception:
+            token_count = 0
+        return (
+            str(getattr(req, "req_id", "") or ""),
+            folder_abs,
+            ranges,
+            token_count,
+        )
+
+    def _remember_pending_store_requests(self, requests: list[Any]) -> None:
+        store_reqs = [
+            req for req in requests if bool(getattr(req, "is_store", False))
+        ]
+        if not store_reqs:
+            return
+        with self._pending_store_lock:
+            for req in store_reqs:
+                self._pending_store_reqs[self._store_req_key(req)] = req
+        _ttft_log("pending_store_remember", reqs=len(store_reqs))
+
+    def _store_requests_with_pending(self, current: list[Any]) -> list[Any]:
+        merged: dict[tuple[Any, ...], Any] = {}
+        for req in current:
+            merged[self._store_req_key(req)] = req
+        with self._pending_store_lock:
+            for key, req in self._pending_store_reqs.items():
+                merged.setdefault(key, req)
+        if len(merged) != len(current):
+            _ttft_log(
+                "pending_store_use",
+                current=len(current),
+                merged=len(merged),
+            )
+        return list(merged.values())
+
+    def _drop_pending_store_requests(self, req_id: str) -> None:
+        if not req_id:
+            return
+        with self._pending_store_lock:
+            stale = [
+                key
+                for key in self._pending_store_reqs
+                if key and str(key[0]) == str(req_id)
+            ]
+            for key in stale:
+                self._pending_store_reqs.pop(key, None)
+        if stale:
+            _ttft_log("pending_store_drop", req=req_id, count=len(stale))
+
     # ---------------- Worker-side ----------------
 
     def _get_bound_requests(self, caller: str) -> list[Any]:
@@ -875,6 +956,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         store_reqs = [
             req for req in metadata_requests if bool(getattr(req, "is_store", False))
         ]
+        store_reqs = self._store_requests_with_pending(store_reqs)
         if not store_reqs:
             return
         if self._radix_request_batch_io:
@@ -1457,6 +1539,30 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     ):
                         emitted_load_req_ids.add(req_id)
 
+            store_available_tokens = available_tokens
+            if (
+                req_id in self._requests_need_load
+                and match.matched_tokens > 0
+                and scheduled_tokens > 0
+            ):
+                store_available_tokens = min(
+                    block_capacity_tokens,
+                    _align_to_block_size(
+                        int(match.matched_tokens) + int(scheduled_tokens),
+                        self._block_size,
+                    ),
+                )
+                if store_target > 0:
+                    store_available_tokens = min(store_available_tokens, store_target)
+                _ttft_log(
+                    "radix_store_available",
+                    req=req_id,
+                    matched=match.matched_tokens,
+                    scheduled=scheduled_tokens,
+                    available=available_tokens,
+                    store_available=store_available_tokens,
+                )
+
             store_prefixes = self._radix_select_store_prefixes(match)
             if store_prefixes:
                 logger.info(
@@ -1468,7 +1574,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             for end_idx, hash_hex in store_prefixes:
                 if not self._should_emit_store_prefix(req_id, end_idx):
                     continue
-                if available_tokens and end_idx > available_tokens:
+                if store_available_tokens and end_idx > store_available_tokens:
+                    _ttft_log(
+                        "radix_store_skip",
+                        req=req_id,
+                        reason="insufficient_available",
+                        end=end_idx,
+                        available=store_available_tokens,
+                    )
                     continue
                 folder_abs = os.path.join(self._storage_path, hash_hex)
                 if self._radix_chunked_storage and aligned_ranges:
@@ -1476,7 +1589,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     if ranged is None:
                         continue
                     _, start, end = ranged
-                    if available_tokens and end > available_tokens:
+                    if store_available_tokens and end > store_available_tokens:
+                        _ttft_log(
+                            "radix_store_skip",
+                            req=req_id,
+                            reason="insufficient_range_available",
+                            end=end,
+                            available=store_available_tokens,
+                        )
                         continue
                     if end <= start:
                         continue
@@ -1761,6 +1881,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_ranges = sum(len(req.radix_chunk_ranges or []) for req in meta.requests)
         except Exception:
             load_reqs = store_reqs = chunk_ranges = 0
+        self._remember_pending_store_requests(list(meta.requests))
         _ttft_log(
             "build_connector_meta",
             requests=len(meta.requests),
@@ -1809,9 +1930,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_matches.pop(req_id, None)
         self._request_store_emitted_tokens.pop(req_id, None)
         self._request_store_target_tokens.pop(req_id, None)
+        self._drop_pending_store_requests(req_id)
         if self._async_store_publish:
             with self._async_store_lock:
                 self._async_store_pending_req_ids.discard(req_id)
+                self._async_store_started_req_ids.discard(req_id)
                 self._async_store_finished_req_ids.discard(req_id)
                 self._async_store_cleanup_req_ids.discard(req_id)
 
@@ -1850,8 +1973,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return True
         with self._async_store_lock:
             pending_req_ids = set(self._async_store_pending_req_ids)
+            started_req_ids = set(self._async_store_started_req_ids)
         if not pending_req_ids:
             return True
+        publishable_req_ids = pending_req_ids & started_req_ids
+        if not publishable_req_ids:
+            _ttft_log(
+                "async_store_wait_start",
+                pending=len(pending_req_ids),
+                started=len(started_req_ids),
+            )
+            return False
 
         while True:
             with self._futures_lock:
@@ -1864,6 +1996,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 break
             time.sleep(0.01)
         if not all_done:
+            _ttft_log(
+                "async_store_wait_futures",
+                pending=len(pending_req_ids),
+                started=len(started_req_ids),
+                futures=len(futures),
+            )
             return False
 
         with self._futures_lock:
@@ -1878,8 +2016,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._flush_storage_writes()
         self._finalize_pending_meta()
         with self._async_store_lock:
-            finished = set(self._async_store_pending_req_ids)
-            self._async_store_pending_req_ids.clear()
+            finished = set(self._async_store_pending_req_ids) & set(
+                self._async_store_started_req_ids
+            )
+            self._async_store_pending_req_ids.difference_update(finished)
+            self._async_store_started_req_ids.difference_update(finished)
             self._async_store_finished_req_ids.update(finished)
         if finished:
             _ttft_log("async_store_ready", reqs=",".join(sorted(finished)))
@@ -4029,9 +4170,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 for task in tasks
                 if str(getattr(task.req, "req_id", "") or "")
             }
-            if req_ids:
-                with self._async_store_lock:
-                    self._async_store_pending_req_ids.update(req_ids)
+            self._mark_async_store_started(req_ids)
         grouped: dict[int, list[_LayerWritePlan]] = {}
         for task in tasks:
             grouped.setdefault(self._write_shard_id(task.rel_path), []).append(task)
@@ -4138,6 +4277,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         ):
             start, end, hash_hex = req.radix_chunk_ranges[0]
             if end <= start:
+                _ttft_log(
+                    "write_plan_skip",
+                    req=req.req_id,
+                    layer=layer_name,
+                    reason="empty_range",
+                    start=start,
+                    end=end,
+                )
                 return None
             folder_abs = os.path.join(self._storage_path, hash_hex)
 
@@ -4149,8 +4296,28 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         except Exception:
             num_tokens = 0
         if self._reserve_write_progress(rel_path, num_tokens):
+            _ttft_log(
+                "write_plan_skip",
+                req=req.req_id,
+                layer=layer_name,
+                reason="reserved",
+                rel_path=rel_path,
+                tokens=num_tokens,
+            )
             return None
+        # Treat async publish as started only after a concrete layer write plan
+        # exists. Metadata can advertise STORE for requests that later produce
+        # no write range, which would otherwise keep the finalizer waiting
+        # forever for a non-existent write.
+        self._mark_async_store_started({req.req_id})
         self._mark_hash_writing_once(folder_abs, num_tokens)
+        _ttft_log(
+            "write_plan_add",
+            req=req.req_id,
+            layer=layer_name,
+            rel_path=rel_path,
+            tokens=num_tokens,
+        )
         return _LayerWritePlan(
             rel_path=rel_path,
             folder_abs=folder_abs,
