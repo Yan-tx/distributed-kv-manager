@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -22,6 +23,12 @@ class V1Storage:
     # Basic IO
     def upload(self, file_path: str, data: bytes) -> bool:
         return self._backend.upload(file_path, data)
+
+    def request_trace(self, reqs: object):
+        fn = getattr(self._backend, "request_trace", None)
+        if callable(fn):
+            return fn(reqs)
+        return nullcontext()
 
     def upload_batch(self, items: list[tuple[str, bytes]]) -> Optional[list[bool]]:
         fn = getattr(self._backend, "upload_batch", None)

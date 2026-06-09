@@ -229,6 +229,8 @@ class StorageFactory:
             async_local_write = bool(
                 _get("layered_async_local_write", True)
             )
+            remote_read_delay_ms = _get("v1_remote_read_delay_ms", None)
+            remote_write_delay_ms = _get("v1_remote_write_delay_ms", None)
             remote_backend_type = _get("remote_backend_type", _get("remote_storage_type", None))
             remote_backend_class = _get("remote_backend_class", None)
             append_layout = _get("radix_append_layout", "per_layer")
@@ -322,6 +324,8 @@ class StorageFactory:
                 stage_remote_to_local=stage_remote_to_local,
                 remote_write_metrics_log=remote_write_metrics_log,
                 async_local_write=async_local_write,
+                remote_read_delay_ms=remote_read_delay_ms,
+                remote_write_delay_ms=remote_write_delay_ms,
             )
 
         else:

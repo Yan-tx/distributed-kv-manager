@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -277,6 +278,12 @@ class V1HashCachedStorage(AbstractStorage):
         )
         logger.info(message)
         print(message, flush=True)
+
+    def request_trace(self, reqs: object):
+        fn = getattr(self._backend, "request_trace", None)
+        if callable(fn):
+            return fn(reqs)
+        return nullcontext()
 
     # ----- 基本 IO -----
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]

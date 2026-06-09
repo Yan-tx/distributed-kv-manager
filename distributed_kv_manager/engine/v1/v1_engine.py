@@ -9,6 +9,7 @@ import sys
 import time
 import struct
 from array import array
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -158,6 +159,7 @@ class _BufferedWrite:
 
 @dataclass
 class _LayerWriteTask:
+    req_id: str
     rel_path: str
     folder_abs: str
     data: bytes
@@ -2234,6 +2236,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def _get_req_id(self, request: Any) -> str:
         return str(getattr(request, "request_id", getattr(request, "req_id", "?")))
 
+    def _storage_request_trace(self, reqs: object):
+        storage = self._v1_storage
+        trace_fn = getattr(storage, "request_trace", None) if storage is not None else None
+        if callable(trace_fn):
+            try:
+                return trace_fn(reqs)
+            except Exception:
+                return nullcontext()
+        return nullcontext()
+
     def _get_prompt_token_ids(self, request: Any) -> list[int]:
         return list(getattr(request, "prompt_token_ids", []) or [])
 
@@ -2950,23 +2962,38 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if not buffered:
             return
 
+        trace_req_ids = sorted({rec.req_id for rec in buffered if rec.req_id})
+        trace_reqs = ",".join(trace_req_ids)
+        upload_start = time.perf_counter()
+        total_bytes = sum(len(rec.data) for rec in buffered)
         upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
         results: Optional[list[bool]] = None
-        if callable(upload_batch_fn):
-            try:
-                results = upload_batch_fn(
-                    [(rec.rel_path, rec.data) for rec in buffered]
-                )
-            except Exception:
-                results = None
-        if results is None or len(results) != len(buffered):
-            results = []
-            for rec in buffered:
+        with self._storage_request_trace(trace_req_ids):
+            if callable(upload_batch_fn):
                 try:
-                    ok = self._v1_storage.upload(rec.rel_path, rec.data)
+                    results = upload_batch_fn(
+                        [(rec.rel_path, rec.data) for rec in buffered]
+                    )
                 except Exception:
-                    ok = False
-                results.append(ok)
+                    results = None
+            if results is None or len(results) != len(buffered):
+                results = []
+                for rec in buffered:
+                    try:
+                        ok = self._v1_storage.upload(rec.rel_path, rec.data)
+                    except Exception:
+                        ok = False
+                    results.append(ok)
+        upload_ms = (time.perf_counter() - upload_start) * 1000.0
+        _ttft_log(
+            "request_store_buffered_upload",
+            reqs=trace_reqs,
+            records=len(buffered),
+            bytes=total_bytes,
+            ok=sum(1 for item in results if item),
+            failed=sum(1 for item in results if not item),
+            elapsed_ms=f"{upload_ms:.3f}",
+        )
 
         merged: dict[str, tuple[int, int, bool]] = {}
         for rec, ok in zip(buffered, results):
@@ -3339,20 +3366,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             offset_start = time.perf_counter()
             raw_list = None
             batch_fn = getattr(self._v1_storage, "download_by_offset_batch", None)
-            if callable(batch_fn):
-                try:
-                    raw_list = batch_fn(offset_specs)
-                except Exception:
-                    raw_list = None
-            if raw_list is None or len(raw_list) != len(offset_specs):
-                raw_list = []
-                for rel_path, offset, size in offset_specs:
+            with self._storage_request_trace(req_id):
+                if callable(batch_fn):
                     try:
-                        raw_list.append(
-                            self._v1_storage.download_by_offset(rel_path, offset, size)
-                        )
+                        raw_list = batch_fn(offset_specs)
                     except Exception:
-                        raw_list.append(None)
+                        raw_list = None
+                if raw_list is None or len(raw_list) != len(offset_specs):
+                    raw_list = []
+                    for rel_path, offset, size in offset_specs:
+                        try:
+                            raw_list.append(
+                                self._v1_storage.download_by_offset(rel_path, offset, size)
+                            )
+                        except Exception:
+                            raw_list.append(None)
             offset_ms = (time.perf_counter() - offset_start) * 1000.0
             for (layer_name, fmt), raw in zip(offset_keys, raw_list):
                 if raw is None:
@@ -3365,17 +3393,18 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         direct_hits = 0
         if direct_paths:
             direct_start = time.perf_counter()
-            try:
-                raw_list = self._v1_storage.download_batch(direct_paths)
-            except Exception:
-                raw_list = None
-            if raw_list is None or len(raw_list) != len(direct_paths):
-                raw_list = []
-                for path in direct_paths:
-                    try:
-                        raw_list.append(self._v1_storage.download(path))
-                    except Exception:
-                        raw_list.append(None)
+            with self._storage_request_trace(req_id):
+                try:
+                    raw_list = self._v1_storage.download_batch(direct_paths)
+                except Exception:
+                    raw_list = None
+                if raw_list is None or len(raw_list) != len(direct_paths):
+                    raw_list = []
+                    for path in direct_paths:
+                        try:
+                            raw_list.append(self._v1_storage.download(path))
+                        except Exception:
+                            raw_list.append(None)
             direct_ms = (time.perf_counter() - direct_start) * 1000.0
             for (layer_name, _rel_path, fmt), raw in zip(direct_specs, raw_list):
                 if raw is None:
@@ -3388,27 +3417,28 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         missing_layers = [name for name in layer_names if name not in out]
         if missing_layers:
             fallback_start = time.perf_counter()
-            for layer_name in missing_layers:
-                for rel_path, fmt, offset_info in fallback_specs.get(layer_name, []):
-                    raw = None
-                    try:
-                        if offset_info is not None:
-                            raw = self._v1_storage.download_by_offset(
-                                rel_path,
-                                int(offset_info[0]),
-                                int(offset_info[1]),
-                            )
-                            if raw is not None:
-                                fmt = offset_info[2] or fmt
-                        if raw is None:
-                            raw = self._v1_storage.download(rel_path)
-                    except Exception:
+            with self._storage_request_trace(req_id):
+                for layer_name in missing_layers:
+                    for rel_path, fmt, offset_info in fallback_specs.get(layer_name, []):
                         raw = None
-                    if raw is None:
-                        continue
-                    out[layer_name] = (raw, fmt)
-                    fallback_hits += 1
-                    break
+                        try:
+                            if offset_info is not None:
+                                raw = self._v1_storage.download_by_offset(
+                                    rel_path,
+                                    int(offset_info[0]),
+                                    int(offset_info[1]),
+                                )
+                                if raw is not None:
+                                    fmt = offset_info[2] or fmt
+                            if raw is None:
+                                raw = self._v1_storage.download(rel_path)
+                        except Exception:
+                            raw = None
+                        if raw is None:
+                            continue
+                        out[layer_name] = (raw, fmt)
+                        fallback_hits += 1
+                        break
             fallback_ms = (time.perf_counter() - fallback_start) * 1000.0
 
         _ttft_log(
@@ -3478,20 +3508,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 else None
             )
             offset_start = time.perf_counter()
-            if callable(batch_fn):
-                try:
-                    raw_list = batch_fn(offset_specs)
-                except Exception:
-                    raw_list = None
-            if raw_list is None or len(raw_list) != len(offset_specs):
-                raw_list = []
-                for rel_path, offset, size in offset_specs:
+            with self._storage_request_trace(req_id):
+                if callable(batch_fn):
                     try:
-                        raw_list.append(
-                            self._v1_storage.download_by_offset(rel_path, offset, size)
-                        )
+                        raw_list = batch_fn(offset_specs)
                     except Exception:
-                        raw_list.append(None)
+                        raw_list = None
+                if raw_list is None or len(raw_list) != len(offset_specs):
+                    raw_list = []
+                    for rel_path, offset, size in offset_specs:
+                        try:
+                            raw_list.append(
+                                self._v1_storage.download_by_offset(rel_path, offset, size)
+                            )
+                        except Exception:
+                            raw_list.append(None)
             offset_ms = (time.perf_counter() - offset_start) * 1000.0
             for (layer_name, start, end, hash_hex, fmt), raw in zip(
                 offset_keys, raw_list
@@ -3503,17 +3534,18 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         if direct_paths:
             direct_start = time.perf_counter()
-            try:
-                raw_list = self._v1_storage.download_batch(direct_paths)
-            except Exception:
-                raw_list = None
-            if raw_list is None or len(raw_list) != len(direct_paths):
-                raw_list = []
-                for path in direct_paths:
-                    try:
-                        raw_list.append(self._v1_storage.download(path))
-                    except Exception:
-                        raw_list.append(None)
+            with self._storage_request_trace(req_id):
+                try:
+                    raw_list = self._v1_storage.download_batch(direct_paths)
+                except Exception:
+                    raw_list = None
+                if raw_list is None or len(raw_list) != len(direct_paths):
+                    raw_list = []
+                    for path in direct_paths:
+                        try:
+                            raw_list.append(self._v1_storage.download(path))
+                        except Exception:
+                            raw_list.append(None)
             direct_ms = (time.perf_counter() - direct_start) * 1000.0
             for (layer_name, start, end, hash_hex, fmt), raw in zip(
                 direct_keys, raw_list
@@ -3574,30 +3606,31 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         )
         if self._v1_storage is not None:
             try:
-                for rel_path, fmt, offset_info in load_candidates:
-                    raw = None
-                    if offset_info is not None:
-                        download_start = time.perf_counter()
-                        raw = self._v1_storage.download_by_offset(
-                            rel_path, offset_info[0], offset_info[1]
-                        )
-                        download_ms += (time.perf_counter() - download_start) * 1000.0
-                        if raw is not None:
-                            fmt = offset_info[2]
-                    if raw is None:
-                        download_start = time.perf_counter()
-                        raw = self._v1_storage.download(rel_path)
-                        download_ms += (time.perf_counter() - download_start) * 1000.0
-                    if raw is None:
-                        continue
-                    loaded_path = rel_path
-                    loaded_fmt = fmt
-                    loaded_bytes = len(raw)
-                    deser_start = time.perf_counter()
-                    kv_cache = self._deserialize_kv(raw, fmt)
-                    deserialize_ms += (time.perf_counter() - deser_start) * 1000.0
-                    if kv_cache is not None:
-                        break
+                with self._storage_request_trace(req.req_id):
+                    for rel_path, fmt, offset_info in load_candidates:
+                        raw = None
+                        if offset_info is not None:
+                            download_start = time.perf_counter()
+                            raw = self._v1_storage.download_by_offset(
+                                rel_path, offset_info[0], offset_info[1]
+                            )
+                            download_ms += (time.perf_counter() - download_start) * 1000.0
+                            if raw is not None:
+                                fmt = offset_info[2]
+                        if raw is None:
+                            download_start = time.perf_counter()
+                            raw = self._v1_storage.download(rel_path)
+                            download_ms += (time.perf_counter() - download_start) * 1000.0
+                        if raw is None:
+                            continue
+                        loaded_path = rel_path
+                        loaded_fmt = fmt
+                        loaded_bytes = len(raw)
+                        deser_start = time.perf_counter()
+                        kv_cache = self._deserialize_kv(raw, fmt)
+                        deserialize_ms += (time.perf_counter() - deser_start) * 1000.0
+                        if kv_cache is not None:
+                            break
             except Exception:
                 kv_cache = None
 
@@ -3896,22 +3929,23 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     offset_start = time.perf_counter()
                     raw_list = None
                     batch_fn = getattr(self._v1_storage, "download_by_offset_batch", None)
-                    if callable(batch_fn):
-                        try:
-                            raw_list = batch_fn(offset_specs)
-                        except Exception:
-                            raw_list = None
-                    if raw_list is None or len(raw_list) != len(offset_specs):
-                        raw_list = []
-                        for rel_path, offset, size in offset_specs:
+                    with self._storage_request_trace(req.req_id):
+                        if callable(batch_fn):
                             try:
-                                raw_list.append(
-                                    self._v1_storage.download_by_offset(
-                                        rel_path, offset, size
-                                    )
-                                )
+                                raw_list = batch_fn(offset_specs)
                             except Exception:
-                                raw_list.append(None)
+                                raw_list = None
+                        if raw_list is None or len(raw_list) != len(offset_specs):
+                            raw_list = []
+                            for rel_path, offset, size in offset_specs:
+                                try:
+                                    raw_list.append(
+                                        self._v1_storage.download_by_offset(
+                                            rel_path, offset, size
+                                        )
+                                    )
+                                except Exception:
+                                    raw_list.append(None)
                     batch_download_ms += (time.perf_counter() - offset_start) * 1000.0
                     for key_spec, raw in zip(offset_keys, raw_list):
                         start, end, hash_hex, rel_path, fmt = key_spec
@@ -3942,7 +3976,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if rel_paths:
                     try:
                         batch_start = time.perf_counter()
-                        raw_list = self._v1_storage.download_batch(rel_paths)
+                        with self._storage_request_trace(req.req_id):
+                            raw_list = self._v1_storage.download_batch(rel_paths)
                         batch_download_ms += (
                             time.perf_counter() - batch_start
                         ) * 1000.0
@@ -4386,6 +4421,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._release_write_progress(rel_path, plan.num_tokens)
             return None
         return _LayerWriteTask(
+            req_id=req.req_id,
             rel_path=rel_path,
             folder_abs=plan.folder_abs,
             data=data,
@@ -4475,21 +4511,36 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
             return
 
+        trace_req_ids = sorted({task.req_id for task in tasks if task.req_id})
+        trace_reqs = ",".join(trace_req_ids)
+        upload_start = time.perf_counter()
+        total_bytes = sum(len(task.data) for task in tasks)
         upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
         results: Optional[list[bool]] = None
-        if callable(upload_batch_fn):
-            try:
-                results = upload_batch_fn([(t.rel_path, t.data) for t in tasks])
-            except Exception:
-                results = None
-        if results is None or len(results) != len(tasks):
-            results = []
-            for task in tasks:
+        with self._storage_request_trace(trace_req_ids):
+            if callable(upload_batch_fn):
                 try:
-                    ok = self._v1_storage.upload(task.rel_path, task.data)
+                    results = upload_batch_fn([(t.rel_path, t.data) for t in tasks])
                 except Exception:
-                    ok = False
-                results.append(ok)
+                    results = None
+            if results is None or len(results) != len(tasks):
+                results = []
+                for task in tasks:
+                    try:
+                        ok = self._v1_storage.upload(task.rel_path, task.data)
+                    except Exception:
+                        ok = False
+                    results.append(ok)
+        upload_ms = (time.perf_counter() - upload_start) * 1000.0
+        _ttft_log(
+            "request_store_upload_batch",
+            reqs=trace_reqs,
+            tasks=len(tasks),
+            bytes=total_bytes,
+            ok=sum(1 for item in results if item),
+            failed=sum(1 for item in results if not item),
+            elapsed_ms=f"{upload_ms:.3f}",
+        )
 
         for task, ok in zip(tasks, results):
             self._update_pending_meta(
@@ -4622,30 +4673,42 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok = False
                 try:
                     offset_info = None
-                    if self._radix_offset_meta and self._v1_meta is not None:
-                        try:
-                            offset_info = self._v1_storage.upload_with_info(
-                                rel_path, data
-                            )
-                        except Exception:
-                            offset_info = None
-                    if offset_info is not None:
-                        ok = True
-                        if self._offset_meta_legacy_write:
-                            self._store_offset_meta(
+                    upload_start = time.perf_counter()
+                    with self._storage_request_trace(req.req_id):
+                        if self._radix_offset_meta and self._v1_meta is not None:
+                            try:
+                                offset_info = self._v1_storage.upload_with_info(
+                                    rel_path, data
+                                )
+                            except Exception:
+                                offset_info = None
+                        if offset_info is not None:
+                            ok = True
+                            if self._offset_meta_legacy_write:
+                                self._store_offset_meta(
+                                    rel_path,
+                                    layer_name,
+                                    num_tokens,
+                                    offset_info[0],
+                                    offset_info[1],
+                                    fmt,
+                                )
+                            self._cache_offset_meta_info(
                                 rel_path,
-                                layer_name,
-                                num_tokens,
-                                offset_info[0],
-                                offset_info[1],
-                                fmt,
+                                (int(offset_info[0]), int(offset_info[1]), fmt),
                             )
-                        self._cache_offset_meta_info(
-                            rel_path,
-                            (int(offset_info[0]), int(offset_info[1]), fmt),
-                        )
-                    else:
-                        ok = self._v1_storage.upload(rel_path, data)
+                        else:
+                            ok = self._v1_storage.upload(rel_path, data)
+                    _ttft_log(
+                        "request_store_upload",
+                        req=req.req_id,
+                        layer=layer_name,
+                        path=rel_path,
+                        bytes=len(data),
+                        ok=ok,
+                        has_info=offset_info is not None,
+                        elapsed_ms=f"{(time.perf_counter() - upload_start) * 1000.0:.3f}",
+                    )
                 except Exception:
                     ok = False
                 prof_upload_end = time.perf_counter() if self._radix_profile else 0.0

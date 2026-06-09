@@ -5,6 +5,8 @@ import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional, Tuple
 
 import torch
@@ -12,6 +14,7 @@ import torch
 from distributed_kv_manager.storage.base import AbstractStorage
 
 logger = logging.getLogger("V1LayeredStorage")
+_TRACE_REQS: ContextVar[str] = ContextVar("dkv_v1_layered_trace_reqs", default="")
 
 
 def _ttft_trace_enabled() -> bool:
@@ -26,6 +29,9 @@ def _ttft_trace_enabled() -> bool:
 def _ttft_log(event: str, **fields) -> None:
     if not _ttft_trace_enabled():
         return
+    trace_reqs = _TRACE_REQS.get("")
+    if trace_reqs and "req" not in fields and "reqs" not in fields:
+        fields = {"reqs": trace_reqs, **fields}
     parts = [f"{k}={v}" for k, v in fields.items()]
     msg = f"[ttft_trace] event={event} {' '.join(parts)}"
     logger.info(msg)
@@ -54,6 +60,8 @@ class V1LayeredStorage(AbstractStorage):
         stage_remote_to_local: bool = False,
         remote_write_metrics_log: bool = False,
         async_local_write: bool = True,
+        remote_read_delay_ms: Optional[float] = None,
+        remote_write_delay_ms: Optional[float] = None,
     ) -> None:
         self._local = local_tier
         self._remote = remote_tier
@@ -66,6 +74,16 @@ class V1LayeredStorage(AbstractStorage):
             remote_write_metrics_log
         )
         self._async_local_write = bool(async_local_write)
+        self._remote_read_delay_ms = self._resolve_delay_ms(
+            remote_read_delay_ms,
+            "DKV_V1_REMOTE_READ_DELAY_MS",
+            "DKV_V1_REMOTE_DELAY_MS",
+        )
+        self._remote_write_delay_ms = self._resolve_delay_ms(
+            remote_write_delay_ms,
+            "DKV_V1_REMOTE_WRITE_DELAY_MS",
+            "DKV_V1_REMOTE_DELAY_MS",
+        )
         async_stage_workers = self._resolve_async_stage_workers()
         self._async_stage_executor: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(
@@ -80,6 +98,19 @@ class V1LayeredStorage(AbstractStorage):
         self._async_stage_max_pending = self._resolve_async_stage_max_pending()
 
     # -------- helpers --------
+
+    @contextmanager
+    def request_trace(self, reqs: object):
+        """Attach request ids to storage-level trace logs in this call context."""
+        if isinstance(reqs, (set, list, tuple)):
+            value = ",".join(str(item) for item in reqs if str(item))
+        else:
+            value = str(reqs or "")
+        token = _TRACE_REQS.set(value)
+        try:
+            yield
+        finally:
+            _TRACE_REQS.reset(token)
 
     @staticmethod
     def _extract_layer_index(file_path: str) -> Optional[int]:
@@ -130,6 +161,44 @@ class V1LayeredStorage(AbstractStorage):
         if raw in ("0", "false", "no", "off"):
             return False
         return bool(config_value)
+
+    @staticmethod
+    def _resolve_delay_ms(config_value: Optional[float], *env_names: str) -> float:
+        for env_name in env_names:
+            raw = os.getenv(env_name, "").strip()
+            if not raw:
+                continue
+            try:
+                return max(0.0, float(raw))
+            except Exception:
+                continue
+        if config_value is None:
+            return 0.0
+        try:
+            return max(0.0, float(config_value))
+        except Exception:
+            return 0.0
+
+    def _inject_remote_delay(
+        self, op: str, paths: int = 1, bytes_count: int = 0
+    ) -> float:
+        configured_ms = (
+            self._remote_write_delay_ms if op == "write" else self._remote_read_delay_ms
+        )
+        if configured_ms <= 0.0:
+            return 0.0
+        start = time.perf_counter()
+        time.sleep(configured_ms / 1000.0)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        _ttft_log(
+            "v1_layered_remote_delay",
+            op=op,
+            paths=int(paths),
+            bytes=int(bytes_count),
+            configured_ms=f"{configured_ms:.3f}",
+            elapsed_ms=f"{elapsed_ms:.3f}",
+        )
+        return elapsed_ms
 
     def _log_remote_write(
         self,
@@ -295,6 +364,7 @@ class V1LayeredStorage(AbstractStorage):
         use_local = self._should_use_local(file_path)
         # 远端始终写入
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("write", 1, len(data))
         remote_ok = self._remote.upload(file_path, data)
         remote_elapsed_ms = (time.perf_counter() - remote_start) * 1000.0
         self._log_remote_write(
@@ -337,6 +407,7 @@ class V1LayeredStorage(AbstractStorage):
             remote_ok=remote_ok,
             local_ok=local_ok,
             local_mode=local_mode,
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_elapsed_ms:.3f}",
             local_ms=f"{local_elapsed_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -357,6 +428,11 @@ class V1LayeredStorage(AbstractStorage):
         use_local_mask = [self._should_use_local(path) for path, _data in items]
 
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay(
+            "write",
+            len(items),
+            sum(len(data) for _path, data in items),
+        )
         remote_results = self._upload_items_to_backend(self._remote, items)
         remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if len(remote_results) != len(items):
@@ -424,6 +500,7 @@ class V1LayeredStorage(AbstractStorage):
             local_ok=sum(1 for ok in local_results_by_idx.values() if ok),
             failed=sum(1 for ok in results if not ok),
             local_mode=local_mode,
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             local_ms=f"{local_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -436,6 +513,7 @@ class V1LayeredStorage(AbstractStorage):
         trace_start = time.perf_counter()
         use_local = self._should_use_local(file_path)
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("write", 1, len(data))
         remote_info: Optional[tuple[int, int]] = None
         upload_with_info_fn = getattr(self._remote, "upload_with_info", None)
         if callable(upload_with_info_fn):
@@ -476,6 +554,7 @@ class V1LayeredStorage(AbstractStorage):
             local_ok=local_ok,
             local_mode=local_mode,
             has_info=remote_info is not None,
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             local_ms=f"{local_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -533,6 +612,7 @@ class V1LayeredStorage(AbstractStorage):
 
         # 回退到远端
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("read", 1, 0)
         data = self._remote.download(file_path)
         remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if data is not None:
@@ -548,6 +628,7 @@ class V1LayeredStorage(AbstractStorage):
                 bytes=len(data),
                 use_local=use_local,
                 local_ms=f"{local_ms:.3f}",
+                remote_delay_ms=f"{remote_delay_ms:.3f}",
                 remote_ms=f"{remote_ms:.3f}",
                 stage_ms=f"{stage_ms:.3f}",
                 stage_mode=stage_mode,
@@ -561,6 +642,7 @@ class V1LayeredStorage(AbstractStorage):
                 bytes=0,
                 use_local=use_local,
                 local_ms=f"{local_ms:.3f}",
+                remote_delay_ms=f"{remote_delay_ms:.3f}",
                 remote_ms=f"{remote_ms:.3f}",
                 stage_ms=f"{stage_ms:.3f}",
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -601,9 +683,15 @@ class V1LayeredStorage(AbstractStorage):
 
         remote_hits = 0
         remote_ms = 0.0
+        remote_delay_ms = 0.0
         if remote_items:
             remote_paths = [path for _idx, path in remote_items]
             remote_start = time.perf_counter()
+            remote_delay_ms = self._inject_remote_delay(
+                "read",
+                len(remote_paths),
+                0,
+            )
             batch_fn = getattr(self._remote, "download_batch", None)
             if callable(batch_fn):
                 try:
@@ -633,6 +721,7 @@ class V1LayeredStorage(AbstractStorage):
             remote_hits=remote_hits,
             misses=sum(1 for item in results if item is None),
             local_ms=f"{local_ms:.3f}",
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             stage_ms=f"{stage_submit_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -674,6 +763,7 @@ class V1LayeredStorage(AbstractStorage):
                 return data
 
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("read", 1, int(size or 0))
         offset_fn = getattr(self._remote, "download_by_offset", None)
         if callable(offset_fn):
             try:
@@ -696,6 +786,7 @@ class V1LayeredStorage(AbstractStorage):
             result="remote_hit" if data is not None else "miss",
             bytes=len(data) if data is not None else 0,
             local_ms=f"{local_ms:.3f}",
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             stage_ms=f"{stage_ms:.3f}",
             stage_mode=stage_mode,
@@ -738,10 +829,16 @@ class V1LayeredStorage(AbstractStorage):
 
         remote_hits = 0
         remote_ms = 0.0
+        remote_delay_ms = 0.0
         stage_submit_ms = 0.0
         if remote_items:
             remote_specs = [spec for _idx, spec in remote_items]
             remote_start = time.perf_counter()
+            remote_delay_ms = self._inject_remote_delay(
+                "read",
+                len(remote_specs),
+                sum(int(size or 0) for _path, _offset, size in remote_specs),
+            )
             batch_fn = getattr(self._remote, "download_by_offset_batch", None)
             raw_list: Optional[list[Optional[bytes]]] = None
             if callable(batch_fn):
@@ -777,6 +874,7 @@ class V1LayeredStorage(AbstractStorage):
             remote_hits=remote_hits,
             misses=sum(1 for item in results if item is None),
             local_ms=f"{local_ms:.3f}",
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             stage_ms=f"{stage_submit_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -818,6 +916,7 @@ class V1LayeredStorage(AbstractStorage):
             )
             return True
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("read", 1, 0)
         data = self._remote.download(file_path)
         remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if data is None:
@@ -825,6 +924,7 @@ class V1LayeredStorage(AbstractStorage):
                 "v1_layered_stage",
                 path=file_path,
                 result="remote_miss",
+                remote_delay_ms=f"{remote_delay_ms:.3f}",
                 remote_ms=f"{remote_ms:.3f}",
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
             )
@@ -838,6 +938,7 @@ class V1LayeredStorage(AbstractStorage):
                 path=file_path,
                 result="ok" if ok else "local_failed",
                 bytes=len(data),
+                remote_delay_ms=f"{remote_delay_ms:.3f}",
                 remote_ms=f"{remote_ms:.3f}",
                 local_ms=f"{local_ms:.3f}",
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
@@ -848,6 +949,7 @@ class V1LayeredStorage(AbstractStorage):
                 "v1_layered_stage",
                 path=file_path,
                 result="exception",
+                remote_delay_ms=f"{remote_delay_ms:.3f}",
                 remote_ms=f"{remote_ms:.3f}",
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
             )
@@ -885,6 +987,7 @@ class V1LayeredStorage(AbstractStorage):
         missing_paths = [file_paths[i] for i in missing_idx]
         raw_list: Optional[list[Optional[bytes]]] = None
         remote_start = time.perf_counter()
+        remote_delay_ms = self._inject_remote_delay("read", len(missing_paths), 0)
         batch_fn = getattr(self._remote, "download_batch", None)
         if callable(batch_fn):
             try:
@@ -913,6 +1016,7 @@ class V1LayeredStorage(AbstractStorage):
             paths=len(file_paths),
             missing=len(missing_paths),
             remote_hits=hit_count,
+            remote_delay_ms=f"{remote_delay_ms:.3f}",
             remote_ms=f"{remote_ms:.3f}",
             local_ms=f"{local_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",

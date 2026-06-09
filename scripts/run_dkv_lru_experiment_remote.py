@@ -41,8 +41,15 @@ def dkv_config(
     *,
     mem_cache_gb: float,
     admission: str,
+    layer_split_front: int,
     store_every_n_chunks: int,
     async_load_workers: int,
+    warmup_layers: int,
+    request_batch_io: bool,
+    offset_batch_read: bool,
+    cross_layer_preload_raw: bool,
+    remote_read_delay_ms: float,
+    remote_write_delay_ms: float,
 ) -> dict:
     kv = run_root / case / "kv"
     return {
@@ -67,11 +74,13 @@ def dkv_config(
             "store_after_prefill": True,
             "remote_dir": str(kv / "remote"),
             "remote_backend_type": "local",
-            "layer_split_front": 0,
+            "layer_split_front": int(layer_split_front),
             "extra_config": {"min_store_tokens": 1},
-            "v1_load_warmup_layers": 28,
+            "v1_load_warmup_layers": int(warmup_layers),
             "v1_async_load_workers": int(async_load_workers),
             "v1_async_stage_workers": int(async_load_workers),
+            "v1_remote_read_delay_ms": float(remote_read_delay_ms),
+            "v1_remote_write_delay_ms": float(remote_write_delay_ms),
             "layer_stage_remote_to_local": False,
             "radix_enable": True,
             "radix_chunk_strategy": "fixed",
@@ -88,10 +97,10 @@ def dkv_config(
             "radix_buffered_writes": True,
             "radix_serialize_format": "raw",
             "radix_offset_meta": True,
-            "radix_request_batch_io": True,
-            "v1_offset_batch_read": True,
+            "radix_request_batch_io": bool(request_batch_io),
+            "v1_offset_batch_read": bool(offset_batch_read),
             "v1_pinned_cpu_save": True,
-            "v1_cross_layer_preload_raw": False,
+            "v1_cross_layer_preload_raw": bool(cross_layer_preload_raw),
         },
         "rank": 0,
         "local_rank": 0,
@@ -113,8 +122,15 @@ def write_case_files(args: argparse.Namespace, case: str, mem_cache_gb: float) -
         case,
         mem_cache_gb=mem_cache_gb,
         admission=args.dkv_dram_cache_admission,
+        layer_split_front=args.dkv_layer_split_front,
         store_every_n_chunks=args.dkv_store_every_n_chunks,
         async_load_workers=args.dkv_async_load_workers,
+        warmup_layers=args.dkv_warmup_layers,
+        request_batch_io=not args.dkv_disable_request_batch_io,
+        offset_batch_read=not args.dkv_disable_offset_batch_read,
+        cross_layer_preload_raw=args.dkv_cross_layer_preload_raw,
+        remote_read_delay_ms=args.dkv_remote_read_delay_ms,
+        remote_write_delay_ms=args.dkv_remote_write_delay_ms,
     )
     (configs / "dkv_allowed.json").write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2),
@@ -358,6 +374,14 @@ def summarize(args: argparse.Namespace, statuses: dict[str, int], capacities: di
         f"pressure_prefixes: `{args.pressure_prefixes}`",
         f"suffix_mode: `{args.suffix_mode}`",
         f"admission: `{args.dkv_dram_cache_admission}`",
+        f"warmup_layers: `{args.dkv_warmup_layers}`",
+        f"async_load_workers: `{args.dkv_async_load_workers}`",
+        f"layer_split_front: `{args.dkv_layer_split_front}`",
+        f"request_batch_io: `{not args.dkv_disable_request_batch_io}`",
+        f"offset_batch_read: `{not args.dkv_disable_offset_batch_read}`",
+        f"cross_layer_preload_raw: `{args.dkv_cross_layer_preload_raw}`",
+        f"remote_read_delay_ms: `{args.dkv_remote_read_delay_ms}`",
+        f"remote_write_delay_ms: `{args.dkv_remote_write_delay_ms}`",
         "",
         "| case | capacity(GB) | phase | ok/req | expected | mean TTFT(s) | mean TPOT(ms) | mean total(s) |",
         "|---|---:|---|---:|---:|---:|---:|---:|",
@@ -438,7 +462,14 @@ def main() -> int:
     parser.add_argument("--lru-on-gb", type=float, default=12.0)
     parser.add_argument("--dkv-dram-cache-admission", default="read_only")
     parser.add_argument("--dkv-store-every-n-chunks", type=int, default=8)
+    parser.add_argument("--dkv-layer-split-front", type=int, default=0)
     parser.add_argument("--dkv-async-load-workers", type=int, default=2)
+    parser.add_argument("--dkv-warmup-layers", type=int, default=28)
+    parser.add_argument("--dkv-disable-request-batch-io", action="store_true")
+    parser.add_argument("--dkv-disable-offset-batch-read", action="store_true")
+    parser.add_argument("--dkv-cross-layer-preload-raw", action="store_true")
+    parser.add_argument("--dkv-remote-read-delay-ms", type=float, default=0.0)
+    parser.add_argument("--dkv-remote-write-delay-ms", type=float, default=0.0)
     parser.add_argument("--dkv-cache-log-every", type=int, default=10)
     args = parser.parse_args()
 
