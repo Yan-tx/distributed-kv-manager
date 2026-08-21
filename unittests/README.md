@@ -12,7 +12,7 @@
 
 ## 一、只跑纯单元测试（无外部依赖）
 
-说明：仅运行 `unittests/`，其中张量相关用例在未安装 torch 时会自动跳过。
+说明：仅运行 `unittests/`，其中张量相关用例在未安装 torch 时会自动跳过。新增的 `acceptance/` 目录包含面向报告验收的功能型单元测试，会打印“功能测试项 / 验证目标 / 执行步骤 / 观测结果 / 判定结论”，便于截图留档。
 
 ```pwsh
 # 1) 在仓库根目录创建并激活虚拟环境（可选）
@@ -23,14 +23,20 @@ python -m venv .venv
 pip install -e .
 pip install pytest
 
-# 3) 运行纯单元测试
-python -m pytest unittests -q
+# 3) 一键运行纯单元测试，并把完整输出保存到 unittests/output/
+python unittests/run_all_unit_tests.py
 ```
 
 等价的 unittest 原生命令：
 
 ```pwsh
 python -m unittest discover -s unittests -p "test_*.py" -v
+```
+
+Windows PowerShell 也可以直接运行：
+
+```pwsh
+.\unittests\run_all_unit_tests.ps1
 ```
 
 ## 二、跑全量测试（tests/ + unittests/）
@@ -79,6 +85,12 @@ python -m pytest tests unittests -q
 
 ```pwsh
 python -m pytest tests/test_kv_engine.py -q
+```
+
+- 只跑验收型功能单元测试：
+
+```pwsh
+python unittests/run_all_unit_tests.py --start-dir unittests/acceptance
 ```
 
 - 只看覆盖率（需要安装 pytest-cov）：
