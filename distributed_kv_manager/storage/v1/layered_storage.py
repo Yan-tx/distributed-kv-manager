@@ -572,6 +572,16 @@ class V1LayeredStorage(AbstractStorage):
         except Exception:
             return None
 
+    def get_record_info_batch(
+        self, file_paths: list[str]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        info_fn = getattr(self._remote, "get_record_info_batch", None)
+        return info_fn(file_paths) if callable(info_fn) else None
+
+    @property
+    def asynchronous_append(self) -> bool:
+        return bool(getattr(self._remote, "asynchronous_append", False))
+
     def download(self, file_path: str) -> Optional[bytes]:  # type: ignore[override]
         """优先从本地读取被缓存的层，否则回退到远端。
 

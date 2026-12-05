@@ -171,6 +171,106 @@ def test_async_store_started_request_can_publish_ready():
     assert core._async_store_finished_req_ids == {"req1"}
 
 
+def test_deferred_store_replans_after_failed_reservation():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    core._probe_trace = False
+    core._radix_request_batch_io = core._defer_save_commit = True
+    core._pending_store_lock = threading.Lock()
+    core._pending_write_lock = threading.Lock()
+    core._pending_store_revision = 0
+    core._pending_store_reqs = {}
+    core._planned_store_revisions = {}
+    core._write_committed_tokens = {}
+    core._write_reserved_tokens = {}
+    core._get_bound_requests = lambda _caller: []
+    request = SimpleNamespace(
+        req_id="pending", is_store=True, token_ids=torch.arange(4),
+        folder_abs="/cache/hash", radix_chunk_ranges=None,
+    )
+    written_layers = []
+
+    def save(layer, _kv, _attn, requests):
+        assert requests == [request]
+        assert not core._reserve_write_progress(layer, 4)
+        written_layers.append(layer)
+
+    core._save_layer_batched = save
+    core._remember_pending_store_requests([request])
+    for _ in range(2):
+        core.save_kv_layer("layer0", None, None)
+        core.save_kv_layer("layer1", None, None)
+    assert written_layers == ["layer0", "layer1"]
+
+    core._mark_write_progress_committed("layer1", 4)
+    core._release_write_progress("layer0", 4)
+    core.save_kv_layer("layer0", None, None)
+    assert written_layers == ["layer0", "layer1", "layer0"]
+
+
+def test_raw_kv_serialization_keeps_wire_format():
+    import struct
+
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    kv = torch.arange(12, dtype=torch.bfloat16).reshape(2, 2, 3).transpose(1, 2)
+    payload = core._serialize_kv_raw(kv)
+    expected = struct.pack("<4sBBBIII", b"KVBN", 1, 2, 3, 2, 3, 2)
+    expected += kv.contiguous().view(torch.uint8).numpy().tobytes()
+    assert payload == expected
+    assert torch.equal(core._deserialize_kv_raw(payload), kv)
+
+
+def test_append_write_handoff_releases_source_blocks_before_publishing():
+    from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl, _PendingMeta
+
+    core = V1KVEngineImpl.__new__(V1KVEngineImpl)
+    core._store_submission_lock = threading.Lock()
+    core._futures_lock = threading.Lock()
+    core._pending_meta_lock = threading.Lock()
+    core._offset_manifest_lock = threading.Lock()
+    core._async_store_lock = threading.Lock()
+    core._save_futures = []
+    core._storage_path = "/cache"
+    core._store_forward_in_progress = True
+    core._pending_meta = {"/cache/hash": _PendingMeta(4, 32, False)}
+    core._offset_manifest_pending = {
+        "hash": {"layer": ("hash/layer.kvbin", None, 32, "raw")}
+    }
+    core._async_store_pending_req_ids = {"req"}
+    core._async_store_started_req_ids = {"req"}
+    core._async_store_finished_req_ids = set()
+    calls = []
+
+    def flush():
+        assert core._async_store_finished_req_ids == {"req"}
+        assert not core._pending_meta
+        calls.append("flush")
+
+    def publish_manifest(manifests):
+        assert calls == ["flush"]
+        assert manifests["hash"]["layer"] == ("hash/layer.kvbin", 256, 32, "raw")
+        calls.append("manifest")
+
+    def publish_hashes(pending):
+        assert calls == ["flush", "manifest"]
+        assert not pending["/cache/hash"].failed
+        calls.append("ready")
+
+    core._flush_storage_writes = flush
+    core._lookup_write_offsets = lambda paths: {paths[0]: (256, 32)}
+    core._cache_offset_meta_info = lambda *_args: None
+    core._flush_offset_manifests = publish_manifest
+    core._publish_pending_hashes = publish_hashes
+    assert not core._publish_staged_append_writes()
+    assert not calls and not core._async_store_finished_req_ids
+    core._store_forward_in_progress = False
+    assert core._publish_staged_append_writes()
+    assert calls == ["flush", "manifest", "ready"]
+
+
 def test_finalize_loaded_kv_uses_suffix_for_partial_external_load():
     from distributed_kv_manager.engine.v1.v1_engine import V1KVEngineImpl
 

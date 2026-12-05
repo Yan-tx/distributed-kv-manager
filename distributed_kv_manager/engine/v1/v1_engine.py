@@ -9,10 +9,11 @@ import sys
 import time
 import struct
 from array import array
-from contextlib import nullcontext
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import safetensors
 import torch
@@ -180,6 +181,17 @@ class _LayerWritePlan:
     kv_layer: torch.Tensor
     attn_metadata: Any
     req: _ReqMeta
+    ready_event: Optional[torch.cuda.Event] = None
+
+
+@dataclass
+class _SaveStagingSlot:
+    host: torch.Tensor
+    device: torch.Tensor
+    host_slots: torch.Tensor
+    slots: torch.Tensor
+    stream: torch.cuda.Stream
+    copied: torch.cuda.Event
 
 
 # ---------------- Engine (connector) implementation ----------------
@@ -232,6 +244,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._request_store_target_tokens: dict[str, int] = {}
         self._pending_store_reqs: dict[tuple[Any, ...], _ReqMeta] = {}
         self._pending_store_lock = threading.Lock()
+        self._pending_store_revision = 0
+        self._planned_store_revisions: dict[str, int] = {}
         self._writing_meta_marked: set[str] = set()
         self._writing_meta_lock = threading.Lock()
         self._async_store_pending_req_ids: set[str] = set()
@@ -239,6 +253,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._async_store_finished_req_ids: set[str] = set()
         self._async_store_cleanup_req_ids: set[str] = set()
         self._async_store_lock = threading.Lock()
+        self._store_submission_lock = threading.Lock()
+        self._store_forward_in_progress = False
         self._async_store_finalizer_lock = threading.Lock()
         self._async_store_finalizer_thread: Optional[threading.Thread] = None
         self._requests: dict[str, Any] = {}
@@ -619,11 +635,25 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._save_sync_front_layers = bool(
             self._get_kv_transfer_value("v1_save_sync_front_layers", False)
         )
+        self._save_staging_pool: deque[_SaveStagingSlot] = deque()
+        self._save_staging_enabled = False
+        self._save_staging_bytes = 0
         self._save_coalesce_ms = max(
             0, self._get_int_config("v1_save_coalesce_ms", 2)
         )
         self._async_store_publish = bool(
             self._get_kv_transfer_value("v1_async_store_publish", False)
+        )
+        self._append_write_handoff = bool(
+            self._async_store_publish
+            and self._radix_request_batch_io
+            and self._defer_save_commit
+            and self._async_save_workers > 0
+            and self._v1_meta is not None
+            and self._radix_offset_meta
+            and self._offset_manifest_enabled
+            and not self._offset_meta_legacy_write
+            and getattr(self._v1_storage, "asynchronous_append", False)
         )
         self._pending_write_shards = [
             {} for _ in range(self._save_flush_shards)
@@ -719,13 +749,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         with self._async_store_lock:
             self._async_store_pending_req_ids.update(cleaned)
             self._async_store_started_req_ids.update(cleaned)
+            if getattr(self, "_append_write_handoff", False):
+                self._async_store_finished_req_ids.difference_update(cleaned)
         _ttft_log("async_store_started", reqs=",".join(sorted(cleaned)))
 
     def _store_req_key(self, req: Any) -> tuple[Any, ...]:
         ranges = tuple(getattr(req, "radix_chunk_ranges", None) or ())
         folder_abs = str(getattr(req, "folder_abs", None) or "")
+        token_ids = getattr(req, "token_ids", None)
         try:
-            token_count = int(getattr(req, "token_ids", torch.empty(0)).numel())
+            token_count = int(token_ids.numel()) if token_ids is not None else 0
         except Exception:
             token_count = 0
         return (
@@ -744,6 +777,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         with self._pending_store_lock:
             for req in store_reqs:
                 self._pending_store_reqs[self._store_req_key(req)] = req
+            self._pending_store_revision += 1
         _ttft_log("pending_store_remember", reqs=len(store_reqs))
 
     def _store_requests_with_pending(self, current: list[Any]) -> list[Any]:
@@ -772,10 +806,47 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             ]
             for key in stale:
                 self._pending_store_reqs.pop(key, None)
+            if stale:
+                self._pending_store_revision += 1
         if stale:
             _ttft_log("pending_store_drop", req=req_id, count=len(stale))
 
     # ---------------- Worker-side ----------------
+
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        if not (
+            self._pinned_cpu_save
+            and self._radix_request_batch_io
+            and self._defer_save_commit
+            and self._save_executor is not None
+        ):
+            return
+        cache = next((cache for cache in kv_caches.values() if cache.is_cuda), None)
+        if cache is None or self._save_staging_pool:
+            return
+        staging_bytes = min(cache.nbytes, 64 << 20)
+        if staging_bytes == 0:
+            return
+        max_slots = min(staging_bytes // cache.element_size(), 1 << 17)
+        try:
+            self._save_staging_pool.extend(
+                _SaveStagingSlot(
+                    host=torch.empty(staging_bytes, dtype=torch.uint8, pin_memory=True),
+                    device=torch.empty(
+                        staging_bytes, dtype=torch.uint8, device=cache.device
+                    ),
+                    host_slots=torch.empty(max_slots, dtype=torch.long, pin_memory=True),
+                    slots=torch.empty(max_slots, dtype=torch.long, device=cache.device),
+                    stream=torch.cuda.Stream(device=cache.device),
+                    copied=torch.cuda.Event(),
+                )
+                for _ in range(self._save_flush_shards)
+            )
+        except RuntimeError as exc:
+            self._save_staging_pool.clear()
+            logger.warning("Could not preallocate pinned KV save buffers: %s", exc)
+        self._save_staging_enabled = bool(self._save_staging_pool)
+        self._save_staging_bytes = staging_bytes if self._save_staging_enabled else 0
 
     def _get_bound_requests(self, caller: str) -> list[Any]:
         metadata = self._get_connector_metadata()
@@ -958,17 +1029,30 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         store_reqs = [
             req for req in metadata_requests if bool(getattr(req, "is_store", False))
         ]
+        deferred_batch = self._radix_request_batch_io and self._defer_save_commit
+        if deferred_batch:
+            with self._pending_store_lock:
+                pending_revision = self._pending_store_revision
+                if (
+                    not store_reqs
+                    and self._planned_store_revisions.get(layer_name) == pending_revision
+                ):
+                    return
         store_reqs = self._store_requests_with_pending(store_reqs)
         if not store_reqs:
             return
         if self._radix_request_batch_io:
-            if self._defer_save_commit:
+            if deferred_batch:
                 self._save_layer_batched(
                     layer_name,
                     kv_layer,
                     attn_metadata,
                     store_reqs,
                 )
+                # Empty decode steps reuse the same pending metadata. A new
+                # store or a released reservation makes this layer eligible again.
+                with self._pending_store_lock:
+                    self._planned_store_revisions[layer_name] = pending_revision
                 return
             if self._save_executor is None or self._should_sync_save_layer(layer_name):
                 self._save_layer_batched(
@@ -1013,7 +1097,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._finalize_pending_meta()
             return
         if self._async_store_publish:
-            self._poll_async_store_completion(block=False)
+            if self._append_write_handoff:
+                with self._store_submission_lock:
+                    self._store_forward_in_progress = False
+                self._ensure_async_store_finalizer()
+            else:
+                self._poll_async_store_completion(block=False)
             _ttft_log("wait_for_save_defer_store_publish")
             return
         while True:
@@ -1040,7 +1129,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         if not self._async_store_publish:
             return None, None
-        self._poll_async_store_completion(block=False)
+        if self._append_write_handoff:
+            self._ensure_async_store_finalizer()
+        else:
+            self._poll_async_store_completion(block=False)
         with self._async_store_lock:
             ready = set(self._async_store_finished_req_ids)
             if finished_req_ids:
@@ -1905,7 +1997,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req_id = ""
         if req_id:
             if self._async_store_publish:
-                self._poll_async_store_completion(block=False)
+                if not self._append_write_handoff:
+                    self._poll_async_store_completion(block=False)
                 with self._async_store_lock:
                     pending = req_id in self._async_store_pending_req_ids
                     finished = req_id in self._async_store_finished_req_ids
@@ -1916,7 +2009,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     _ttft_log("request_finished_defer_free", req=req_id)
                     return True, None
             self._cleanup_request_state(req_id)
-        self._finalize_pending_meta()
+        if not self._append_write_handoff:
+            self._finalize_pending_meta()
         return False, None
 
     # ---------------- helpers ----------------
@@ -1943,6 +2037,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def _ensure_async_store_finalizer(self) -> None:
         if not self._async_store_publish:
             return
+        with self._async_store_lock:
+            if not self._async_store_pending_req_ids:
+                return
         with self._async_store_finalizer_lock:
             thread = self._async_store_finalizer_thread
             if thread is not None and thread.is_alive():
@@ -1962,13 +2059,70 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     has_pending = bool(self._async_store_pending_req_ids)
                 if not has_pending:
                     return
-                if self._poll_async_store_completion(block=True):
+                if self._append_write_handoff:
+                    done = self._publish_staged_append_writes()
+                else:
+                    done = self._poll_async_store_completion(block=True)
+                if done:
                     continue
                 time.sleep(0.01)
         finally:
             with self._async_store_finalizer_lock:
                 if self._async_store_finalizer_thread is threading.current_thread():
                     self._async_store_finalizer_thread = None
+            if self._append_write_handoff:
+                self._ensure_async_store_finalizer()
+
+    def _publish_staged_append_writes(self) -> bool:
+        with self._store_submission_lock:
+            if self._store_forward_in_progress:
+                return False
+            with self._futures_lock:
+                if not all(future.done() for future in self._save_futures):
+                    return False
+                futures = self._save_futures[:]
+                self._save_futures.clear()
+            with self._pending_meta_lock:
+                pending = dict(self._pending_meta)
+                self._pending_meta.clear()
+            with self._offset_manifest_lock:
+                manifests = dict(self._offset_manifest_pending)
+                self._offset_manifest_pending.clear()
+            with self._async_store_lock:
+                staged = self._async_store_pending_req_ids & self._async_store_started_req_ids
+                self._async_store_pending_req_ids.difference_update(staged)
+                self._async_store_started_req_ids.difference_update(staged)
+                # The append queue owns independent bytes. The scheduler may
+                # return the source GPU blocks while these records are persisted.
+                self._async_store_finished_req_ids.update(staged)
+
+        for future in futures:
+            try:
+                future.result()
+            except Exception:
+                logger.exception("Could not stage a KV write")
+                for entry in pending.values():
+                    entry.failed = True
+        if not staged and not pending and not manifests:
+            return False
+
+        self._flush_storage_writes()
+        paths = [path for entries in manifests.values() for path, *_ in entries.values()]
+        offsets = self._lookup_write_offsets(paths)
+        for folder_rel, entries in manifests.items():
+            folder_abs = os.path.join(self._storage_path, folder_rel)
+            for layer, (path, _, _, fmt) in entries.items():
+                info = offsets.get(path)
+                if info is None:
+                    if folder_abs in pending:
+                        pending[folder_abs].failed = True
+                    continue
+                offset, size = info
+                entries[layer] = path, offset, size, fmt
+                self._cache_offset_meta_info(path, (offset, size, fmt))
+        self._flush_offset_manifests(manifests)
+        self._publish_pending_hashes(pending)
+        return True
 
     def _poll_async_store_completion(self, block: bool = False) -> bool:
         if not self._async_store_publish:
@@ -2996,6 +3150,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         )
 
         merged: dict[str, tuple[int, int, bool]] = {}
+        offsets = self._lookup_write_offsets(
+            [rec.rel_path for rec, ok in zip(buffered, results) if ok]
+        )
         for rec, ok in zip(buffered, results):
             if not ok:
                 try:
@@ -3009,26 +3166,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     pass
             fmt = "raw" if rec.rel_path.endswith(".kvbin") else "safetensors"
             layer_name = os.path.splitext(os.path.basename(rec.rel_path))[0]
-            offset_info = None
-            if ok and self._radix_offset_meta and self._v1_meta is not None:
-                try:
-                    offset_info = self._v1_storage.get_record_info(rec.rel_path)
-                except Exception:
-                    offset_info = None
-                if offset_info is not None:
-                    if self._offset_meta_legacy_write:
-                        self._store_offset_meta(
-                            rec.rel_path,
-                            layer_name,
-                            rec.num_tokens,
-                            offset_info[0],
-                            offset_info[1],
-                            fmt,
-                        )
-                    self._cache_offset_meta_info(
+            offset_info = offsets.get(rec.rel_path) if ok else None
+            if offset_info is not None:
+                if self._offset_meta_legacy_write:
+                    self._store_offset_meta(
                         rec.rel_path,
-                        (int(offset_info[0]), int(offset_info[1]), fmt),
+                        layer_name,
+                        rec.num_tokens,
+                        offset_info[0],
+                        offset_info[1],
+                        fmt,
                     )
+                self._cache_offset_meta_info(
+                    rec.rel_path,
+                    (int(offset_info[0]), int(offset_info[1]), fmt),
+                )
             if ok:
                 self._record_offset_manifest_entry(
                     rec.rel_path,
@@ -3051,6 +3203,30 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         for folder_abs, (num_tokens, total_size, ok) in merged.items():
             self._update_pending_meta(folder_abs, num_tokens, total_size, ok)
 
+    def _lookup_write_offsets(
+        self, paths: list[str]
+    ) -> dict[str, Optional[tuple[int, int]]]:
+        if not paths or not self._radix_offset_meta or self._v1_meta is None:
+            return {}
+        storage = self._v1_storage
+        if storage is None:
+            return {}
+        try:
+            batch = getattr(storage, "get_record_info_batch", None)
+            offsets = batch(paths) if callable(batch) else None
+        except Exception:
+            offsets = None
+        if offsets is not None and len(offsets) == len(paths):
+            return dict(zip(paths, offsets))
+
+        result = {}
+        for path in paths:
+            try:
+                result[path] = storage.get_record_info(path)
+            except Exception:
+                result[path] = None
+        return result
+
     def _flush_storage_writes(self) -> None:
         if self._v1_storage is None:
             return
@@ -3070,6 +3246,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         with self._pending_meta_lock:
             pending = dict(self._pending_meta)
             self._pending_meta.clear()
+        self._publish_pending_hashes(pending)
+
+    def _publish_pending_hashes(self, pending: dict[str, _PendingMeta]) -> None:
+        if self._v1_meta is None:
+            return
         for folder_abs, entry in pending.items():
             if entry.failed:
                 continue
@@ -3236,7 +3417,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             cached = self._offset_manifest_cache.setdefault(folder_rel, {})
             cached[str(layer_name)] = entry
 
-    def _flush_offset_manifests(self) -> None:
+    def _flush_offset_manifests(
+        self,
+        pending: Optional[dict[str, dict[str, tuple[str, Optional[int], Optional[int], str]]]] = None,
+    ) -> None:
         if (
             not self._radix_offset_meta
             or not self._offset_manifest_enabled
@@ -3245,12 +3429,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             with self._offset_manifest_lock:
                 self._offset_manifest_pending.clear()
             return
-        with self._offset_manifest_lock:
-            pending = {
-                folder_rel: dict(entries)
-                for folder_rel, entries in self._offset_manifest_pending.items()
-            }
-            self._offset_manifest_pending.clear()
+        if pending is None:
+            with self._offset_manifest_lock:
+                pending = {
+                    folder_rel: dict(entries)
+                    for folder_rel, entries in self._offset_manifest_pending.items()
+                }
+                self._offset_manifest_pending.clear()
         for folder_rel, entries in pending.items():
             try:
                 manifest = self._get_offset_manifest(folder_rel)
@@ -4164,7 +4349,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if not plans:
             return
         if self._defer_save_commit:
-            self._enqueue_write_tasks(plans)
+            if kv_layer.is_cuda and self._save_staging_enabled:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(kv_layer.device))
+                for plan in plans:
+                    plan.ready_event = ready
+            if self._append_write_handoff:
+                with self._store_submission_lock:
+                    self._store_forward_in_progress = True
+                    self._enqueue_write_tasks(plans)
+            else:
+                self._enqueue_write_tasks(plans)
             return
         tasks = self._build_layer_write_tasks_from_plans(plans)
         if tasks:
@@ -4208,7 +4403,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._mark_async_store_started(req_ids)
         grouped: dict[int, list[_LayerWritePlan]] = {}
         for task in tasks:
-            grouped.setdefault(self._write_shard_id(task.rel_path), []).append(task)
+            key = task.layer_name if task.ready_event is not None else task.rel_path
+            grouped.setdefault(self._write_shard_id(key), []).append(task)
 
         scheduled_futures: list[Any] = []
         for shard_id, shard_tasks in grouped.items():
@@ -4284,6 +4480,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 return
             if reserved == num_tokens and committed < num_tokens:
                 self._write_reserved_tokens.pop(rel_path, None)
+            else:
+                return
+        with self._pending_store_lock:
+            self._pending_store_revision += 1
 
     def _mark_write_progress_committed(self, rel_path: str, num_tokens: int) -> None:
         with self._pending_write_lock:
@@ -4344,8 +4544,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # exists. Metadata can advertise STORE for requests that later produce
         # no write range, which would otherwise keep the finalizer waiting
         # forever for a non-existent write.
-        self._mark_async_store_started({req.req_id})
-        self._mark_hash_writing_once(folder_abs, num_tokens)
+        if not (self._radix_request_batch_io and self._defer_save_commit):
+            self._mark_async_store_started({req.req_id})
+            self._mark_hash_writing_once(folder_abs, num_tokens)
         _ttft_log(
             "write_plan_add",
             req=req.req_id,
@@ -4381,11 +4582,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return None
         return self._build_layer_write_task_from_plan(plan)
 
-    def _build_layer_write_task_from_plan(
-        self, plan: _LayerWritePlan
-    ) -> Optional[_LayerWriteTask]:
+    def _plan_slot_mapping(self, plan: _LayerWritePlan) -> torch.Tensor:
         req = plan.req
-        chunk_slot_mapping = req.slot_mapping
         if (
             self._radix_chunked_storage
             and self._radix_enable
@@ -4393,30 +4591,35 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             and req.radix_chunk_ranges
         ):
             start, end, _hash_hex = req.radix_chunk_ranges[0]
-            if end <= start:
+            return req.slot_mapping[start:end] if end > start else req.slot_mapping[:0]
+        return req.slot_mapping
+
+    def _build_layer_write_task_from_plan(
+        self, plan: _LayerWritePlan, staged: Optional[torch.Tensor] = None
+    ) -> Optional[_LayerWriteTask]:
+        req = plan.req
+        if staged is None:
+            slots = self._plan_slot_mapping(plan)
+            if slots.numel() == 0:
                 self._release_write_progress(plan.rel_path, plan.num_tokens)
                 return None
-            chunk_slot_mapping = req.slot_mapping[start:end]
-        kv_cache = _extract_kv_from_layer(
-            plan.kv_layer,
-            chunk_slot_mapping,
-            plan.attn_metadata,
-        )
-        if self._pinned_cpu_save:
-            kv_cache = self._copy_to_pinned_cpu(kv_cache)
+            context = self._stage_layer_for_serialization(plan, slots)
+        else:
+            context = nullcontext(staged)
         fmt = plan.fmt
-        data = self._serialize_kv(kv_cache, fmt)
         rel_path = plan.rel_path
-        if data is None and fmt != "safetensors":
-            self._release_write_progress(plan.rel_path, plan.num_tokens)
-            fmt = "safetensors"
-            rel_path = os.path.join(
-                os.path.basename(plan.folder_abs),
-                f"{plan.layer_name}{self._get_kv_ext(fmt)}",
-            )
-            if self._reserve_write_progress(rel_path, plan.num_tokens):
-                return None
+        with context as kv_cache:
             data = self._serialize_kv(kv_cache, fmt)
+            if data is None and fmt != "safetensors":
+                self._release_write_progress(plan.rel_path, plan.num_tokens)
+                fmt = "safetensors"
+                rel_path = os.path.join(
+                    os.path.basename(plan.folder_abs),
+                    f"{plan.layer_name}{self._get_kv_ext(fmt)}",
+                )
+                if self._reserve_write_progress(rel_path, plan.num_tokens):
+                    return None
+                data = self._serialize_kv(kv_cache, fmt)
         if data is None:
             self._release_write_progress(rel_path, plan.num_tokens)
             return None
@@ -4431,6 +4634,71 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             token_ids=req.token_ids,
             mm_hashes=req.mm_hashes,
         )
+
+    @contextmanager
+    def _stage_layer_for_serialization(
+        self, plan: _LayerWritePlan, slots: torch.Tensor
+    ) -> Iterator[torch.Tensor]:
+        if plan.ready_event is None:
+            cache = _extract_kv_from_layer(plan.kv_layer, slots, plan.attn_metadata)
+            yield self._copy_to_pinned_cpu(cache) if self._pinned_cpu_save else cache
+            return
+
+        # Each shard holds a staging slot until it has made an independent
+        # serialized copy. The producer event orders reads of the paged KV.
+        try:
+            staging = self._save_staging_pool.popleft()
+        except IndexError:
+            stream = torch.cuda.current_stream(plan.kv_layer.device)
+            stream.wait_event(plan.ready_event)
+            cache = _extract_kv_from_layer(plan.kv_layer, slots, plan.attn_metadata)
+            yield self._copy_to_pinned_cpu(cache)
+            return
+        completed = False
+        try:
+            with torch.inference_mode(), torch.cuda.stream(staging.stream):
+                staging.stream.wait_event(plan.ready_event)
+                cache = self._gather_layer_into_staging(plan, slots, staging)
+                if cache.nbytes <= staging.host.nbytes:
+                    host = staging.host[:cache.nbytes].view(cache.dtype).view(cache.shape)
+                    host.copy_(cache, non_blocking=True)
+                else:
+                    host = self._copy_to_pinned_cpu(cache)
+                staging.copied.record()
+            staging.copied.synchronize()
+            completed = True
+            yield host
+        finally:
+            if completed:
+                self._save_staging_pool.append(staging)
+
+    def _gather_layer_into_staging(
+        self, plan: _LayerWritePlan, slots: torch.Tensor, staging: _SaveStagingSlot
+    ) -> torch.Tensor:
+        layer = plan.kv_layer
+        mla = _is_mla_attention_metadata(plan.attn_metadata)
+        token_axis = 0 if mla else 1
+        pages, page_size = layer.shape[token_axis : token_axis + 2]
+        capacity = pages * page_size
+        take = min(slots.numel(), capacity)
+        width = layer.numel() // (capacity if mla else 2 * capacity)
+        shape = (take, width) if mla else (2, take, width)
+        nbytes = layer.element_size() * (take * width if mla else 2 * take * width)
+        if take <= staging.slots.numel() and nbytes <= staging.device.nbytes:
+            try:
+                view = layer.view(capacity, width) if mla else layer.view(2, capacity, width)
+            except RuntimeError:
+                pass
+            else:
+                host_indices = staging.host_slots[:take]
+                host_indices.copy_(slots.reshape(-1)[:take])
+                indices = staging.slots[:take]
+                indices.copy_(host_indices, non_blocking=True)
+                indices.clamp_(0, capacity - 1)
+                out = staging.device[:nbytes].view(layer.dtype).view(shape)
+                return torch.index_select(view, token_axis, indices, out=out)
+        device_slots = slots.to(device=layer.device, non_blocking=True)
+        return _extract_kv_from_layer(layer, device_slots, plan.attn_metadata)
 
     def _copy_to_pinned_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
         if not tensor.is_cuda:
@@ -4458,11 +4726,60 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     def _build_layer_write_tasks_from_plans(
         self, plans: list[_LayerWritePlan]
     ) -> list[_LayerWriteTask]:
+        groups: dict[torch.cuda.Event, list[_LayerWritePlan]] = {}
         tasks: list[_LayerWriteTask] = []
         for plan in plans:
+            if self._defer_save_commit:
+                self._mark_hash_writing_once(plan.folder_abs, plan.num_tokens)
+            if plan.ready_event is not None and plan.fmt == "raw":
+                groups.setdefault(plan.ready_event, []).append(plan)
+                continue
             task = self._build_layer_write_task_from_plan(plan)
             if task is not None:
                 tasks.append(task)
+        for group in groups.values():
+            tasks.extend(self._stage_layer_group(group))
+        return tasks
+
+    def _stage_layer_group(self, plans: list[_LayerWritePlan]) -> list[_LayerWriteTask]:
+        first = plans[0]
+        layer = first.kv_layer
+        mla = _is_mla_attention_metadata(first.attn_metadata)
+        token_axis = 0 if mla else 1
+        pages, page_size = layer.shape[token_axis : token_axis + 2]
+        capacity = pages * page_size
+        max_tokens = min(capacity, self._save_staging_bytes * capacity // layer.nbytes)
+        batches: list[list[tuple[_LayerWritePlan, torch.Tensor]]] = []
+        batch: list[tuple[_LayerWritePlan, torch.Tensor]] = []
+        batch_tokens = 0
+        for plan in plans:
+            slots = self._plan_slot_mapping(plan)
+            if batch and batch_tokens + slots.numel() > max_tokens:
+                batches.append(batch)
+                batch = []
+                batch_tokens = 0
+            batch.append((plan, slots))
+            batch_tokens += slots.numel()
+        if batch:
+            batches.append(batch)
+
+        tasks: list[_LayerWriteTask] = []
+        for batch in batches:
+            if len(batch) == 1:
+                task = self._build_layer_write_task_from_plan(batch[0][0])
+                if task is not None:
+                    tasks.append(task)
+                continue
+            slots = torch.cat([slots for _, slots in batch])
+            with self._stage_layer_for_serialization(first, slots) as staged:
+                start = 0
+                for plan, plan_slots in batch:
+                    size = plan_slots.numel()
+                    cache = staged.narrow(token_axis, start, size)
+                    task = self._build_layer_write_task_from_plan(plan, staged=cache)
+                    if task is not None:
+                        tasks.append(task)
+                    start += size
         return tasks
 
     def _select_warmup_layers(
@@ -4542,6 +4859,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             elapsed_ms=f"{upload_ms:.3f}",
         )
 
+        offsets = {}
+        if not self._append_write_handoff:
+            offsets = self._lookup_write_offsets(
+                [task.rel_path for task, ok in zip(tasks, results) if ok]
+            )
         for task, ok in zip(tasks, results):
             self._update_pending_meta(
                 task.folder_abs,
@@ -4550,26 +4872,21 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 ok,
             )
             if ok:
-                offset_info = None
-                if self._radix_offset_meta and self._v1_meta is not None:
-                    try:
-                        offset_info = self._v1_storage.get_record_info(task.rel_path)
-                    except Exception:
-                        offset_info = None
-                    if offset_info is not None:
-                        if self._offset_meta_legacy_write:
-                            self._store_offset_meta(
-                                task.rel_path,
-                                task.layer_name,
-                                task.num_tokens,
-                                offset_info[0],
-                                offset_info[1],
-                                task.fmt,
-                            )
-                        self._cache_offset_meta_info(
+                offset_info = offsets.get(task.rel_path)
+                if offset_info is not None:
+                    if self._offset_meta_legacy_write:
+                        self._store_offset_meta(
                             task.rel_path,
-                            (int(offset_info[0]), int(offset_info[1]), task.fmt),
+                            task.layer_name,
+                            task.num_tokens,
+                            offset_info[0],
+                            offset_info[1],
+                            task.fmt,
                         )
+                    self._cache_offset_meta_info(
+                        task.rel_path,
+                        (int(offset_info[0]), int(offset_info[1]), task.fmt),
+                    )
                 self._record_offset_manifest_entry(
                     task.rel_path,
                     task.layer_name,
@@ -5024,8 +5341,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if dtype_code is None:
                 return None
             cpu = kv_cache.detach().cpu()
-            if not cpu.is_contiguous():
-                cpu = cpu.contiguous()
             shape = tuple(int(s) for s in cpu.shape)
             ndims = len(shape)
             if ndims > 255:
@@ -5035,9 +5350,18 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
             if ndims:
                 header += struct.pack("<" + "I" * ndims, *shape)
-            byte_view = cpu.view(torch.uint8)
-            data = byte_view.numpy().tobytes()
-            return header + data
+            if cpu.ndim > 1 and cpu.shape[0] == 2 and not cpu.is_contiguous():
+                # A batched gather stores keys and values in separate contiguous
+                # regions. Serialize a subrange directly in the existing format.
+                key, value = cpu.unbind()
+                if key.is_contiguous() and value.is_contiguous():
+                    return b"".join((
+                        header,
+                        memoryview(key.view(torch.uint8).numpy()).cast("B"),
+                        memoryview(value.view(torch.uint8).numpy()).cast("B"),
+                    ))
+            byte_view = cpu.contiguous().view(torch.uint8)
+            return b"".join((header, memoryview(byte_view.numpy()).cast("B")))
         except Exception:
             return None
 

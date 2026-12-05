@@ -331,6 +331,16 @@ class V1HashCachedStorage(AbstractStorage):
             return None
         return info_fn(file_path)
 
+    def get_record_info_batch(
+        self, file_paths: list[str]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        info_fn = getattr(self._backend, "get_record_info_batch", None)
+        return info_fn(file_paths) if callable(info_fn) else None
+
+    @property
+    def asynchronous_append(self) -> bool:
+        return bool(getattr(self._backend, "asynchronous_append", False))
+
     def download_by_offset(
         self, file_path: str, offset: int, size: int
     ) -> Optional[bytes]:

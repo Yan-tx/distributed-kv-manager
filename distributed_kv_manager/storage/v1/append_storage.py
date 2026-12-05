@@ -14,7 +14,6 @@ import struct
 import threading
 import zlib
 import time
-import hashlib
 from collections import deque
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -51,7 +50,7 @@ class _FileState:
         self.path = path
         self.lock = threading.Lock()
         self.index: Dict[str, _RecordInfo] = {}
-        self.dedupe: Dict[bytes, _RecordInfo] = {}
+        self.dedupe: Dict[tuple[int, int], list[_RecordInfo]] = {}
         self.index_loaded = False
         self.handle = open(path, "a+b")
 
@@ -95,6 +94,7 @@ class RadixAppendStorage(AbstractStorage):
         self._fsync_writes = fsync_writes
         self._flush_writes = bool(flush_writes)
         self._async_writes = bool(async_writes)
+        self.asynchronous_append = self._async_writes
         self._batch_max_bytes = int(batch_max_bytes)
         self._batch_max_records = int(batch_max_records)
         self._batch_max_delay_ms = int(batch_max_delay_ms)
@@ -168,9 +168,23 @@ class RadixAppendStorage(AbstractStorage):
             return state
 
     @staticmethod
-    def _digest_bytes(data: bytes) -> bytes:
-        # 16B digest keeps map compact while collision risk remains negligible.
-        return hashlib.blake2b(data, digest_size=16).digest()
+    def _matches_existing_payload(
+        state: _FileState, record: _RecordInfo, data: bytes
+    ) -> bool:
+        # The CRC selects candidates. Compare their bytes before emitting an alias.
+        position = state.handle.tell()
+        payload = memoryview(data)
+        try:
+            state.handle.seek(record.offset)
+            for start in range(0, len(data), 1 << 20):
+                chunk = payload[start : start + (1 << 20)]
+                if state.handle.read(len(chunk)) != chunk:
+                    return False
+            return True
+        except OSError:
+            return False
+        finally:
+            state.handle.seek(position)
 
     def _write_alias_record_locked(
         self,
@@ -226,18 +240,18 @@ class RadixAppendStorage(AbstractStorage):
         return info
 
     def _append_record_locked(self, state: _FileState, rec: _AppendRecord) -> None:
-        digest: Optional[bytes] = None
+        candidates = None
         if self._enable_dedupe and rec.data:
-            digest = self._digest_bytes(rec.data)
-            existed = state.dedupe.get(digest)
-            if existed is not None and int(existed.size) == len(rec.data):
-                self._write_alias_record_locked(
-                    state,
-                    rec.file_path,
-                    rec.path_bytes,
-                    existed,
-                )
-                return
+            candidates = state.dedupe.setdefault((len(rec.data), rec.crc32), [])
+            for existed in candidates:
+                if self._matches_existing_payload(state, existed, rec.data):
+                    self._write_alias_record_locked(
+                        state,
+                        rec.file_path,
+                        rec.path_bytes,
+                        existed,
+                    )
+                    return
 
         info = self._write_data_record_locked(
             state,
@@ -246,8 +260,8 @@ class RadixAppendStorage(AbstractStorage):
             rec.data,
             rec.crc32,
         )
-        if digest is not None:
-            state.dedupe[digest] = info
+        if candidates is not None:
+            candidates.append(info)
 
     def _ensure_index_loaded(self, state: _FileState) -> None:
         if state.index_loaded:
@@ -448,6 +462,17 @@ class RadixAppendStorage(AbstractStorage):
 
     def get_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
         self._flush_async_writes_for_read()
+        return self._get_committed_record_info(file_path)
+
+    def get_record_info_batch(
+        self, file_paths: list[str]
+    ) -> list[Optional[tuple[int, int]]]:
+        if not file_paths:
+            return []
+        self._flush_async_writes_for_read()
+        return [self._get_committed_record_info(path) for path in file_paths]
+
+    def _get_committed_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
         data_file = self._get_data_file(file_path)
         state = self._get_state(data_file, create=False)
         if state is None:
