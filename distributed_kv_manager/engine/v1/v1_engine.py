@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 import safetensors
+from . import packed_kv
 import torch
 
 from .base import (
@@ -814,6 +815,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     # ---------------- Worker-side ----------------
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        if packed_kv.enabled():
+            if not kv_caches:
+                raise ValueError("DKV received no KV layers")
+            self._packed_num_layers = len(kv_caches)
+            for layer in kv_caches.values():
+                _, page_size, _, _ = packed_kv.geometry(layer)
+                if page_size != self._block_size:
+                    raise ValueError(f"page size mismatch {page_size} != {self._block_size}")
+            print(f"DKV flash026 registered {len(kv_caches)} KV layers", flush=True)
         if not (
             self._pinned_cpu_save
             and self._radix_request_batch_io
@@ -923,6 +933,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
                 )
 
+            if packed_kv.enabled() and len(layer_jobs) != self._packed_num_layers:
+                raise RuntimeError(f"DKV incomplete load: {len(layer_jobs)} of {self._packed_num_layers} layers")
             preload_future = self._submit_cross_layer_preload(req, layer_jobs)
             for layer_name, kv_cache_layer, layer_attn_metadata, stage_future in layer_jobs:
                 if self._load_executor is None or self._should_sync_layer(
@@ -986,6 +998,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             try:
                 f.result()
             except Exception as exc:
+                if packed_kv.enabled():
+                    raise RuntimeError(f"DKV incomplete async load {layer_name}") from exc
                 logger.warning(
                     "[v1_engine] wait_for_layer_load failed: layer=%s err=%s",
                     layer_name,
@@ -1735,7 +1749,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             try:
                 nbids = new_block_ids[i] if i < len(new_block_ids) else None
                 flat = self._normalize_block_ids(nbids)
-                if flat:
+                if req_id in (getattr(cached_reqs, "resumed_req_ids", None) or ()):
+                    self._request_block_ids[req_id] = list(flat)
+                elif flat:
                     self._merge_block_ids(req_id, flat)
             except Exception:
                 pass
@@ -4203,6 +4219,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         expected_tokens=end - start,
                     )
                 if kv_chunk is None:
+                    if packed_kv.enabled():
+                        raise RuntimeError(f"DKV incomplete chunk {layer_name}/{start}:{end}")
                     _ttft_log(
                         "load_and_inject",
                         req=req.req_id,
@@ -4220,6 +4238,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     return
                 chunks.append((start, end, kv_chunk))
             inject_start = time.perf_counter()
+            if packed_kv.enabled():
+                pos = 0
+                for lo, hi, _ in chunks:
+                    if lo != pos or hi <= lo:
+                        raise RuntimeError("DKV incomplete or overlapping ranges")
+                    pos = hi
+                if pos != req.slot_mapping.numel():
+                    raise RuntimeError("DKV incomplete slot coverage")
             for start, end, kv_chunk in chunks:
                 _inject_kv_into_layer(
                     kv_cache_layer,
@@ -4294,6 +4320,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             )
         load_ms = (time.perf_counter() - load_start) * 1000.0
         if kv_cache is None:
+            if packed_kv.enabled():
+                raise RuntimeError(f"DKV incomplete layer {layer_name}")
             self._trace_pipeline("load_end_miss", layer_name, req)
             _ttft_log(
                 "load_and_inject",
@@ -4676,9 +4704,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self, plan: _LayerWritePlan, slots: torch.Tensor, staging: _SaveStagingSlot
     ) -> torch.Tensor:
         layer = plan.kv_layer
+        if packed_kv.enabled():
+            return packed_kv.gather(layer, slots)
         mla = _is_mla_attention_metadata(plan.attn_metadata)
         token_axis = 0 if mla else 1
-        pages, page_size = layer.shape[token_axis : token_axis + 2]
+        pages, page_size = (packed_kv.geometry(layer)[:2] if packed_kv.enabled()
+                            else layer.shape[token_axis : token_axis + 2])
         capacity = pages * page_size
         take = min(slots.numel(), capacity)
         width = layer.numel() // (capacity if mla else 2 * capacity)
@@ -4746,7 +4777,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         layer = first.kv_layer
         mla = _is_mla_attention_metadata(first.attn_metadata)
         token_axis = 0 if mla else 1
-        pages, page_size = layer.shape[token_axis : token_axis + 2]
+        pages, page_size = (packed_kv.geometry(layer)[:2] if packed_kv.enabled()
+                            else layer.shape[token_axis : token_axis + 2])
         capacity = pages * page_size
         max_tokens = min(capacity, self._save_staging_bytes * capacity // layer.nbytes)
         batches: list[list[tuple[_LayerWritePlan, torch.Tensor]]] = []
@@ -5540,6 +5572,8 @@ def _inject_kv_into_layer(
     slot_mapping: torch.Tensor,
     attn_metadata: Any,
 ) -> None:
+    if packed_kv.enabled():
+        return packed_kv.inject(dst_kv_cache_layer, src_kv_cache, slot_mapping)
     shape = dst_kv_cache_layer.shape
     if _is_mla_attention_metadata(attn_metadata):
         num_pages, page_size = int(shape[0]), int(shape[1])
@@ -5570,6 +5604,8 @@ def _extract_kv_from_layer(
     slot_mapping: torch.Tensor,
     attn_metadata: Any,
 ) -> torch.Tensor:
+    if packed_kv.enabled():
+        return packed_kv.gather(layer, slot_mapping)
     if _is_mla_attention_metadata(attn_metadata):
         num_pages, page_size = int(layer.shape[0]), int(layer.shape[1])
         view = layer.reshape(num_pages * page_size, -1)

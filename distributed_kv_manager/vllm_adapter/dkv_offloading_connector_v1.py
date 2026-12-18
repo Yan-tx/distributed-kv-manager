@@ -10,11 +10,14 @@ from types import SimpleNamespace
 import inspect
 import logging
 import torch
+import os
 
 try:
     from vllm.config import VllmConfig
     from vllm.logger import init_logger
 except Exception:  # pragma: no cover - compatibility shim
+    if os.getenv("DKV_KV_LAYOUT") == "flash026":
+        raise
     class VllmConfig:  # type: ignore
         def __init__(self) -> None:
             self.model_config = None
@@ -36,6 +39,8 @@ try:
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 except Exception:  # pragma: no cover - compatibility shim
+    if os.getenv("DKV_KV_LAYOUT") == "flash026":
+        raise
     # 轻量级兜底 stub，避免不同 vLLM 版本缺失符号导致 ImportError
     from typing import Any, Dict, List
 
@@ -116,7 +121,12 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
     # TODO: 若在核心实现中添加分层异步 load/store 的新接口或 metadata 字段，这里需补充转发/绑定
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):  # noqa: D401,E501
-        self._init_base(vllm_config, role, kv_cache_config)
+        if os.getenv("DKV_KV_LAYOUT") == "flash026":
+            if kv_cache_config is None:
+                raise RuntimeError("vLLM 0.26 requires kv_cache_config")
+            super().__init__(vllm_config, role, kv_cache_config)
+        else:
+            self._init_base(vllm_config, role, kv_cache_config)
         self.kv_cache_config = kv_cache_config
         self._logger = logging.getLogger(self.__class__.__name__)
         # 在 engine 层创建核心实现，并由本类1:1转发
@@ -195,6 +205,10 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
     # --- Metadata binding bridge ---
     # vLLM 会在适配器上绑定/清理 metadata；这里转发到核心，使 worker 侧核心可读取
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        if os.getenv("DKV_KV_LAYOUT") == "flash026":
+            super().bind_connector_metadata(connector_metadata)
+            self._core.bind_connector_metadata(connector_metadata)
+            return
         try:
             super().bind_connector_metadata(connector_metadata)
         except Exception:
@@ -205,6 +219,10 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
             self._logger.exception("Failed to bind connector metadata to DKV core")
 
     def clear_connector_metadata(self) -> None:
+        if os.getenv("DKV_KV_LAYOUT") == "flash026":
+            super().clear_connector_metadata()
+            self._core.clear_connector_metadata()
+            return
         try:
             super().clear_connector_metadata()
         except Exception:
