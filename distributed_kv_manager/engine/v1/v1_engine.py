@@ -11,11 +11,11 @@ import struct
 from array import array
 from collections import deque
 from contextlib import contextmanager, nullcontext
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
-import safetensors
+import safetensors.torch
 from . import packed_kv
 import torch
 
@@ -66,8 +66,10 @@ class _ReqMeta:
     is_store: bool
     mm_hashes: list[str]
     folder_abs: Optional[str] = None
-    # radix chunked storage: list of (start, end, hash_hex) with slot_mapping indices
+    # Ranges always use global prefix coordinates. A local STORE carries only
+    # [start, end) in token_ids and slot_mapping; never slice it twice.
     radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None
+    store_slots_local: bool = False
 
     @staticmethod
     def make_meta(
@@ -79,6 +81,7 @@ class _ReqMeta:
         mm_hashes: list[str],
         folder_abs: Optional[str] = None,
         radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None,
+        store_slots_local: bool = False,
     ) -> "_ReqMeta":
         valid_num_tokens = _align_to_block_size(len(token_ids), block_size)
         token_ids_tensor = torch.tensor(token_ids)[:valid_num_tokens]
@@ -98,6 +101,7 @@ class _ReqMeta:
             mm_hashes=mm_hashes,
             folder_abs=folder_abs,
             radix_chunk_ranges=radix_chunk_ranges,
+            store_slots_local=store_slots_local,
         )
 
 
@@ -119,6 +123,7 @@ class _V1Metadata(KVConnectorMetadata):
         mm_hashes: list[str],
         folder_abs: Optional[str] = None,
         radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None,
+        store_slots_local: bool = False,
     ) -> None:
         self.requests.append(
             _ReqMeta.make_meta(
@@ -130,6 +135,7 @@ class _V1Metadata(KVConnectorMetadata):
                 mm_hashes,
                 folder_abs=folder_abs,
                 radix_chunk_ranges=radix_chunk_ranges,
+                store_slots_local=store_slots_local,
             )
         )
 
@@ -148,6 +154,7 @@ class _PendingMeta:
     num_tokens: int
     total_size: int
     failed: bool
+    layer_paths: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -256,6 +263,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._async_store_lock = threading.Lock()
         self._store_submission_lock = threading.Lock()
         self._store_forward_in_progress = False
+        self._closing = threading.Event()
+        self._prefetch_thread: Optional[threading.Thread] = None
         self._async_store_finalizer_lock = threading.Lock()
         self._async_store_finalizer_thread: Optional[threading.Thread] = None
         self._requests: dict[str, Any] = {}
@@ -265,7 +274,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         logger.info("[v1_engine] dkv_storage_path=%s", self._storage_path)
 
         # v1 storage backend (A1) + metadata (B1)
-        self._v1_storage: Optional[V1Storage]
+        self._v1_storage: Optional[V1Storage] = None
         self._v1_meta: Optional[V1MetadataClient] = None
         self._v1_kv_expire_time: int = 0
         self._radix_enable = False
@@ -287,6 +296,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._radix_store_intermediate = True
         self._radix_store_every_n = 1
         self._radix_chunked_storage = False
+        self._radix_compact_store_meta = False
+        self._batch_publish = False
         self._radix_request_batch_io = True
         self._radix_profile = False
         self._radix_profile_every = 1
@@ -417,6 +428,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     "radix_chunked_storage",
                     radix_append_storage,
                 )
+            )
+            compact = self._get_kv_transfer_value("radix_compact_store_meta", False)
+            self._radix_compact_store_meta = (
+                self._radix_enable and self._radix_chunked_storage
+                and str(compact).strip().lower() in ("1", "true", "yes", "on")
             )
             self._radix_request_batch_io = bool(
                 self._get_kv_transfer_value("radix_request_batch_io", True)
@@ -557,6 +573,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     getattr(self._kv_transfer_config, "kv_expire_time", 0)
                 )
                 meta_manager = KVMetadataManager(endpoints=endpoints, prefix=prefix)
+                if (
+                    self._get_kv_transfer_value("v1_batch_publish", False) is True
+                    and self._radix_enable and self._radix_chunked_storage
+                    and self._radix_offset_meta and self._offset_manifest_enabled
+                    and not self._offset_meta_legacy_write and len(endpoints) <= 1
+                ):
+                    client = meta_manager.connection_pool.get_connection()
+                    # [] explicitly selects the local cross-process SQLite backend.
+                    method = "transaction" if endpoints else "put_many"
+                    self._batch_publish = callable(getattr(client, method, None))
+                    meta_manager.batch_reads = self._batch_publish
                 self._v1_meta = V1MetadataClient(
                     meta_manager, default_expire=self._v1_kv_expire_time
                 )
@@ -584,6 +611,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         daemon=True,
                     )
                     t.start()
+                    self._prefetch_thread = t
                     logger.info(
                         "[v1_engine] scheduled initial v1 prefetch for top_k=%d hashes",
                         top_k,
@@ -592,7 +620,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._v1_meta = None
                 self._v1_kv_expire_time = 0
         except Exception:
-            # 存储初始化失败时，只保留 debug 路径
+            logger.exception("[v1_engine] storage initialization failed")
+            if self._v1_storage is not None:
+                self._v1_storage.close()
             self._v1_storage = None
         self._layer_load_futures: dict[str, list[Any]] = {}
         self._save_futures: list[Any] = []
@@ -614,6 +644,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._get_kv_transfer_value("layer_stage_remote_to_local", True)
         )
         self._async_load_workers = self._get_int_config("v1_async_load_workers", 4)
+        self._packed_load_bytes = 0
+        if packed_kv.enabled():
+            mib = int(self._get_kv_transfer_value("v1_packed_load_mib", 0))
+            if mib < 0:
+                raise ValueError("v1_packed_load_mib must be nonnegative")
+            self._packed_load_bytes = mib << 20
+            logger.info("DKV packed load MiB=%d workers=%d", mib, self._async_load_workers)
+        self._pinned_layer_load = bool(
+            self._get_kv_transfer_value("v1_pinned_layer_load", False)
+        )
         self._async_stage_workers = self._get_int_config(
             "v1_async_stage_workers", max(1, self._async_load_workers)
         )
@@ -638,6 +678,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         )
         self._save_staging_pool: deque[_SaveStagingSlot] = deque()
         self._save_staging_enabled = False
+        self._load_staging_pool: deque[_SaveStagingSlot] = deque()
         self._save_staging_bytes = 0
         self._save_coalesce_ms = max(
             0, self._get_int_config("v1_save_coalesce_ms", 2)
@@ -762,6 +803,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             token_count = int(token_ids.numel()) if token_ids is not None else 0
         except Exception:
             token_count = 0
+        if getattr(req, "store_slots_local", False):
+            token_count = self._store_prefix_end(req)
         return (
             str(getattr(req, "req_id", "") or ""),
             folder_abs,
@@ -824,6 +867,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if page_size != self._block_size:
                     raise ValueError(f"page size mismatch {page_size} != {self._block_size}")
             print(f"DKV flash026 registered {len(kv_caches)} KV layers", flush=True)
+        if getattr(getattr(self, "_v1_storage", None), "asynchronous_append", False):
+            self._expected_append_layers = frozenset(kv_caches)
         if not (
             self._pinned_cpu_save
             and self._radix_request_batch_io
@@ -858,6 +903,24 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._save_staging_enabled = bool(self._save_staging_pool)
         self._save_staging_bytes = staging_bytes if self._save_staging_enabled else 0
 
+        # F05 loads 63,488 BF16 tokens (124 MiB) per layer. Do not enlarge
+        # the single save shard or alter how the write path schedules work.
+        if self._pinned_layer_load and self._save_staging_enabled:
+            load_bytes = min(cache.nbytes, 128 << 20)
+            self._load_staging_pool.extend(
+                _SaveStagingSlot(
+                    host=torch.empty(load_bytes, dtype=torch.uint8, pin_memory=True),
+                    device=torch.empty(
+                        load_bytes, dtype=torch.uint8, device=cache.device
+                    ),
+                    host_slots=torch.empty(max_slots, dtype=torch.long, pin_memory=True),
+                    slots=torch.empty(max_slots, dtype=torch.long, device=cache.device),
+                    stream=torch.cuda.Stream(device=cache.device),
+                    copied=torch.cuda.Event(),
+                )
+                for _ in range(max(1, self._async_load_workers))
+            )
+
     def _get_bound_requests(self, caller: str) -> list[Any]:
         metadata = self._get_connector_metadata()
         requests = getattr(metadata, "requests", None)
@@ -877,7 +940,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
         trace_start = time.perf_counter()
-        load_req_count = 0
         sync_layer_count = 0
         async_layer_count = 0
         stage_submit_count = 0
@@ -889,11 +951,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
             )
             return
-        # TODO: 逐层异步加载设计：
-        # - 若 metadata 带有 reqs_to_load_layers，逐层调度后台 download -> GPU copy 任务，记录 layer -> future
-        # - get_finished/connector_output 可回传完成的 layer，供调度侧释放/继续
-        # - 当前实现按 layer_split_front 同步前层/异步后层。
-
         attn_metadata = getattr(forward_context, "attn_metadata", None)
 
         layers = getattr(forward_context, "no_compile_layers", {})
@@ -901,69 +958,69 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         warmup_layer_names = self._select_warmup_layers(
             list(layers.keys()), self._load_warmup_layers
         )
-        for req in metadata_requests:
-            if bool(getattr(req, "is_store", False)):
-                continue
-            load_req_count += 1
-            logger.info(
-                "[v1_engine] inject %d tokens into paged KV",
-                int(req.slot_mapping.numel()),
+        requests = [r for r in metadata_requests if not getattr(r, "is_store", False)]
+        load_req_count = len(requests)
+        if not requests:
+            return
+        if self._pinned_layer_load:
+            # Populate each manifest once before the per-layer workers fan out.
+            self._prefetch_offset_manifests(
+                [h for req in requests for _, _, h in (req.radix_chunk_ranges or ())]
             )
-            layer_jobs: list[tuple[str, torch.Tensor, Any, Optional[Any]]] = []
-            for layer_name, layer in layers.items():
-                kv_cache_attr = getattr(layer, "kv_cache", None)
-                if kv_cache_attr is None:
-                    continue
-                if isinstance(kv_cache_attr, torch.Tensor):
-                    kv_cache_layer = kv_cache_attr
-                else:
-                    kv_cache_layer = kv_cache_attr[
-                        getattr(forward_context, "virtual_engine", 0)
-                    ]
-                layer_attn_metadata = attn_metadata
-                if isinstance(attn_metadata, dict):
-                    layer_attn_metadata = attn_metadata.get(
-                        layer_name, attn_metadata
-                    )
-                # Do not stage remote layers before load. The load path can read
-                # remote bytes directly, and layered storage backfills local tier
-                # asynchronously after a remote hit.
-                stage_future = None
-                layer_jobs.append(
-                    (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
-                )
+        layer_jobs: list[tuple[str, torch.Tensor, Any, Optional[Any]]] = []
+        for layer_name, layer in layers.items():
+            kv_cache_attr = getattr(layer, "kv_cache", None)
+            if kv_cache_attr is None:
+                continue
+            if isinstance(kv_cache_attr, torch.Tensor):
+                kv_cache_layer = kv_cache_attr
+            else:
+                kv_cache_layer = kv_cache_attr[
+                    getattr(forward_context, "virtual_engine", 0)
+                ]
+            layer_attn_metadata = attn_metadata
+            if isinstance(attn_metadata, dict):
+                layer_attn_metadata = attn_metadata.get(layer_name, attn_metadata)
+            # Do not stage remote layers before load. The load path can read
+            # remote bytes directly, and layered storage backfills local tier
+            # asynchronously after a remote hit.
+            stage_future = None
+            layer_jobs.append(
+                (layer_name, kv_cache_layer, layer_attn_metadata, stage_future)
+            )
 
-            if packed_kv.enabled() and len(layer_jobs) != self._packed_num_layers:
-                raise RuntimeError(f"DKV incomplete load: {len(layer_jobs)} of {self._packed_num_layers} layers")
-            preload_future = self._submit_cross_layer_preload(req, layer_jobs)
-            for layer_name, kv_cache_layer, layer_attn_metadata, stage_future in layer_jobs:
-                if self._load_executor is None or self._should_sync_layer(
-                    layer_name
-                ):
-                    self._load_and_inject(
-                        layer_name,
-                        kv_cache_layer,
-                        req,
-                        layer_attn_metadata,
-                        stage_future=stage_future,
-                        preload_future=preload_future,
-                    )
-                    sync_layer_count += 1
-                    continue
-                future = self._load_executor.submit(
-                    self._load_and_inject,
-                    layer_name,
-                    kv_cache_layer,
-                    req,
-                    layer_attn_metadata,
-                    stage_future,
-                    preload_future,
-                )
-                with self._futures_lock:
-                    self._layer_load_futures.setdefault(layer_name, []).append(
-                        future
-                    )
-                async_layer_count += 1
+        if packed_kv.enabled() and len(layer_jobs) != self._packed_num_layers:
+            raise RuntimeError(f"DKV incomplete load: {len(layer_jobs)} of {self._packed_num_layers} layers")
+
+        def load_jobs():
+            for req in requests:
+                yield req, self._submit_cross_layer_preload(req, layer_jobs)
+
+        # Attention waits for the same layer of all requests. Submit those
+        # first, so it can run while later layers are still being loaded.
+        if self._pinned_layer_load:
+            jobs = list(load_jobs())
+            order = ((job, layer) for layer in layer_jobs for job in jobs)
+        else:
+            order = ((job, layer) for job in load_jobs() for layer in layer_jobs)
+        for (req, preload_future), layer_job in order:
+            layer_name, kv_cache_layer, layer_attn_metadata, stage_future = layer_job
+            args = (
+                layer_name,
+                kv_cache_layer,
+                req,
+                layer_attn_metadata,
+                stage_future,
+                preload_future,
+            )
+            if self._load_executor is None or self._should_sync_layer(layer_name):
+                self._load_and_inject(*args)
+                sync_layer_count += 1
+                continue
+            future = self._load_executor.submit(self._load_and_inject, *args)
+            with self._futures_lock:
+                self._layer_load_futures.setdefault(layer_name, []).append(future)
+            async_layer_count += 1
 
         if self._load_executor is not None and warmup_layer_names:
             if self._wait_trace:
@@ -1005,6 +1062,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     layer_name,
                     exc,
                 )
+        if futures and _ttft_trace_enabled():
+            stats = getattr(getattr(self._v1_storage, "_backend", None), "cache_stats", None)
+            if callable(stats):
+                _ttft_log("load_cache", layer=layer_name, **stats())
         if self._wait_trace:
             wait_ms = (time.perf_counter() - wait_start) * 1000.0
             logger.info(
@@ -1137,6 +1198,40 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._flush_storage_writes()
         self._finalize_pending_meta()
         return
+
+    def close(self) -> None:
+        """Drain submitted work before closing storage, even on early shutdown."""
+        with self._async_store_finalizer_lock:
+            if self._closing.is_set():
+                return
+            self._closing.set()
+            finalizer = self._async_store_finalizer_thread
+        if finalizer is not None:
+            finalizer.join()
+        if self._prefetch_thread is not None:
+            self._prefetch_thread.join()
+        try:
+            if not self._async_store_publish or self._save_executor is None:
+                self.wait_for_save()
+            else:
+                # Leave exceptions on the futures for the normal publication
+                # checks. A producer may add more futures while it runs.
+                while True:
+                    with self._futures_lock:
+                        active = [f for f in self._save_futures if not f.done()]
+                    if not active:
+                        break
+                    wait(active)
+                if self._append_write_handoff:
+                    self._publish_staged_append_writes()
+                else:
+                    self._poll_async_store_completion(block=True)
+        finally:
+            for pool in (self._save_executor, self._load_executor, self._stage_executor):
+                if pool is not None:
+                    pool.shutdown(wait=True)
+            if self._v1_storage is not None:
+                self._v1_storage.close()
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -1488,6 +1583,68 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         )
         return True
 
+    def _add_radix_stores(
+        self,
+        meta: _V1Metadata,
+        req_id: str,
+        tokens: list[int],
+        block_ids: list[int],
+        mm_hashes: list[str],
+        match: _RadixMatch,
+        available: int,
+    ) -> None:
+        """Emit one STORE per checkpoint, retaining the full-prefix hash."""
+        block = self._block_size
+        available = min(available, len(tokens), len(block_ids) * block)
+        if available < block:
+            return
+        compact = self._radix_chunked_storage and getattr(
+            self, "_radix_compact_store_meta", False
+        )
+        ranges = {}
+        if self._radix_chunked_storage:
+            ranges = {h: (start, end) for _, start, end, h in
+                      self._radix_build_aligned_ranges(match)}
+        for end, digest in self._radix_select_store_prefixes(match):
+            if end > available:
+                break
+            if not self._should_emit_store_prefix(req_id, end):
+                continue
+            start = 0
+            chunk_ranges = None
+            if self._radix_chunked_storage:
+                aligned = ranges.get(digest)
+                if aligned is None:
+                    break
+                start, aligned_end = aligned
+                if not (0 <= start < end == aligned_end) or start % block or end % block:
+                    break
+                chunk_ranges = [(start, end, digest)]
+            selected = block_ids[start // block:end // block] if compact else block_ids
+            if compact and any(b < 0 for b in selected):
+                break
+            meta.add_request(
+                req_id=req_id,
+                token_ids=tokens[start:end] if compact else tokens[:end],
+                block_ids=selected,
+                block_size=block,
+                is_store=True,
+                mm_hashes=mm_hashes,
+                folder_abs=os.path.join(self._storage_path, digest),
+                radix_chunk_ranges=chunk_ranges,
+                store_slots_local=compact,
+            )
+            self._mark_store_prefix_emitted(req_id, end)
+
+    def _radix_available_tokens(
+        self, blocks: list[int], computed: int, scheduled: Optional[int]
+    ) -> int:
+        capacity = len(blocks) * self._block_size
+        if scheduled is None:
+            return capacity  # Older scheduler outputs omit the per-request budget.
+        total = max(0, int(computed)) + max(0, int(scheduled))
+        return min(capacity, _align_to_block_size(total, self._block_size))
+
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         trace_start = time.perf_counter()
         meta = _V1Metadata()
@@ -1508,18 +1665,20 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             new_block_ids = self._normalize_block_ids(getattr(new_req, "block_ids", None))
             block_ids = self._merge_block_ids(req_id, new_block_ids) if new_block_ids else self._request_block_ids.get(req_id, [])
             if not block_ids:
+                if self._radix_enable:
+                    # Keep pending LOADs until the scheduler allocates real blocks.
+                    continue
                 block_ids = [0]
-            scheduled_tokens = int(
-                getattr(scheduler_output, "num_scheduled_tokens", {}).get(req_id, 0)
-            )
-            if scheduled_tokens > 0:
-                scheduled_tokens = _align_to_block_size(
-                    scheduled_tokens, self._block_size
-                )
-            block_capacity_tokens = max(0, len(block_ids) * int(self._block_size))
+            scheduled = getattr(scheduler_output, "num_scheduled_tokens", {}).get(req_id)
+            block_capacity_tokens = len(block_ids) * self._block_size
             available_tokens = block_capacity_tokens
-            if scheduled_tokens > 0:
-                available_tokens = min(available_tokens, scheduled_tokens)
+            if self._radix_enable:
+                computed = int(getattr(new_req, "num_computed_tokens", 0) or 0)
+                available_tokens = self._radix_available_tokens(block_ids, computed, scheduled)
+            elif scheduled and int(scheduled) >= self._block_size:
+                available_tokens = min(
+                    available_tokens, _align_to_block_size(int(scheduled), self._block_size)
+                )
 
             if not self._radix_enable:
                 num_tokens_to_check = _align_to_block_size(
@@ -1621,11 +1780,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     continue
                 match = self._radix_match_prefix(raw_tokens, mm_hashes)
 
-            aligned_ranges = (
-                self._radix_build_aligned_ranges(match)
-                if self._radix_chunked_storage
-                else []
-            )
             if store_target > 0 and match.matched_tokens >= store_target:
                 self._mark_store_prefix_emitted(req_id, store_target)
 
@@ -1647,115 +1801,40 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     ):
                         emitted_load_req_ids.add(req_id)
 
-            store_available_tokens = available_tokens
-            if (
-                req_id in self._requests_need_load
-                and match.matched_tokens > 0
-                and scheduled_tokens > 0
-            ):
-                store_available_tokens = min(
-                    block_capacity_tokens,
-                    _align_to_block_size(
-                        int(match.matched_tokens) + int(scheduled_tokens),
-                        self._block_size,
-                    ),
+            if req_id in emitted_load_req_ids:
+                # Some schedulers already include the external hit in computed.
+                available_tokens = self._radix_available_tokens(
+                    block_ids, max(computed, match.matched_tokens), scheduled
                 )
-                if store_target > 0:
-                    store_available_tokens = min(store_available_tokens, store_target)
-                _ttft_log(
-                    "radix_store_available",
-                    req=req_id,
-                    matched=match.matched_tokens,
-                    scheduled=scheduled_tokens,
-                    available=available_tokens,
-                    store_available=store_available_tokens,
-                )
-
-            store_prefixes = self._radix_select_store_prefixes(match)
-            if store_prefixes:
-                logger.info(
-                    "[v1_engine] build_connector_meta(radix): req=%s -> STORE prefixes=%d",
-                    req_id,
-                    len(store_prefixes),
-                )
-            ranges_by_hash = {h: (idx, start, end) for idx, start, end, h in aligned_ranges}
-            for end_idx, hash_hex in store_prefixes:
-                if not self._should_emit_store_prefix(req_id, end_idx):
-                    continue
-                if store_available_tokens and end_idx > store_available_tokens:
-                    _ttft_log(
-                        "radix_store_skip",
-                        req=req_id,
-                        reason="insufficient_available",
-                        end=end_idx,
-                        available=store_available_tokens,
-                    )
-                    continue
-                folder_abs = os.path.join(self._storage_path, hash_hex)
-                if self._radix_chunked_storage and aligned_ranges:
-                    ranged = ranges_by_hash.get(hash_hex)
-                    if ranged is None:
-                        continue
-                    _, start, end = ranged
-                    if store_available_tokens and end > store_available_tokens:
-                        _ttft_log(
-                            "radix_store_skip",
-                            req=req_id,
-                            reason="insufficient_range_available",
-                            end=end,
-                            available=store_available_tokens,
-                        )
-                        continue
-                    if end <= start:
-                        continue
-                    meta.add_request(
-                        req_id=req_id,
-                        token_ids=raw_tokens[:end_idx],
-                        block_ids=block_ids,
-                        block_size=self._block_size,
-                        is_store=True,
-                        mm_hashes=mm_hashes,
-                        folder_abs=folder_abs,
-                        radix_chunk_ranges=[(start, end, hash_hex)],
-                    )
-                    self._mark_store_prefix_emitted(req_id, end_idx)
-                else:
-                    meta.add_request(
-                        req_id=req_id,
-                        token_ids=raw_tokens[:end_idx],
-                        block_ids=block_ids,
-                        block_size=self._block_size,
-                        is_store=True,
-                        mm_hashes=mm_hashes,
-                        folder_abs=folder_abs,
-                    )
-                    self._mark_store_prefix_emitted(req_id, end_idx)
+            self._add_radix_stores(
+                meta, req_id, raw_tokens, block_ids, mm_hashes, match,
+                min(available_tokens, store_target),
+            )
 
         # 已缓存请求（可选）
         cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
         try:
             req_ids = list(getattr(cached_reqs, "req_ids", []) or [])
-            resumed = list(
-                getattr(cached_reqs, "resumed_from_preemption", []) or []
-            )
+            resumed_ids = set(getattr(cached_reqs, "resumed_req_ids", None) or ())
+            resumed = getattr(cached_reqs, "resumed_from_preemption", None) or ()
+            resumed_ids.update(req_id for req_id, flag in zip(req_ids, resumed) if flag)
             new_block_ids = list(getattr(cached_reqs, "new_block_ids", []) or [])
             num_computed = list(
                 getattr(cached_reqs, "num_computed_tokens", []) or []
             )
         except Exception:
-            req_ids, resumed, new_block_ids, num_computed = [], [], [], []
+            req_ids, resumed_ids, new_block_ids, num_computed = [], set(), [], []
 
         for i, req_id in enumerate(req_ids):
-            try:
-                nbids = new_block_ids[i] if i < len(new_block_ids) else None
-                flat = self._normalize_block_ids(nbids)
-                if req_id in (getattr(cached_reqs, "resumed_req_ids", None) or ()):
-                    self._request_block_ids[req_id] = list(flat)
-                elif flat:
-                    self._merge_block_ids(req_id, flat)
-            except Exception:
-                pass
-            is_resumed = resumed[i] if i < len(resumed) else False
+            nbids = new_block_ids[i] if i < len(new_block_ids) else None
+            flat = self._normalize_block_ids(nbids)
+            if req_id in resumed_ids and (self._radix_enable or packed_kv.enabled()):
+                # vLLM supplies a replacement table after preemption.
+                # The old physical blocks may already belong to another request.
+                self._request_block_ids[req_id] = flat
+                self._drop_pending_store_requests(req_id)
+            elif flat:
+                self._merge_block_ids(req_id, flat)
             if req_id in self._requests_need_load:
                 request = self._requests_need_load[req_id]
                 total_tokens = int(
@@ -1769,10 +1848,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 token_ids = list(
                     getattr(request, "all_token_ids", [])[:total_tokens]
                 )
-                nbids = new_block_ids[i] if i < len(new_block_ids) else None
-                flat = self._normalize_block_ids(nbids)
-                block_ids = self._merge_block_ids(req_id, flat) if flat else self._request_block_ids.get(req_id, [])
+                block_ids = self._request_block_ids.get(req_id, [])
                 if not block_ids:
+                    if self._radix_enable:
+                        continue
                     block_ids = [0]
                 mm_hashes = [
                     getattr(f, "identifier", "")
@@ -1913,23 +1992,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 block_ids_full = self._request_block_ids.get(req_id, [])
                 if not block_ids_full:
                     continue
-                available_tokens = max(0, len(block_ids_full) * int(self._block_size))
-                # cap by computed tokens if available
-                try:
-                    total_tokens = int(
-                        (num_computed[i] if i < len(num_computed) else 0)
-                        + getattr(
-                            scheduler_output,
-                            "num_scheduled_tokens",
-                            {},
-                        ).get(req_id, 0)
-                    )
-                except Exception:
-                    total_tokens = 0
-                if total_tokens > 0:
-                    total_tokens = _align_to_block_size(total_tokens, self._block_size)
-                    available_tokens = min(available_tokens, total_tokens)
-                if self._v1_meta_batch_probe and available_tokens <= 0:
+                available_tokens = self._radix_available_tokens(
+                    block_ids_full,
+                    num_computed[i] if i < len(num_computed) else 0,
+                    getattr(scheduler_output, "num_scheduled_tokens", {}).get(req_id),
+                )
+                if available_tokens <= 0:
                     continue
                 match = self._radix_match_prefix(raw_tokens_full, mm_hashes_full)
                 target_tokens = self._set_request_store_target(
@@ -1938,50 +2006,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if target_tokens > 0 and match.matched_tokens >= target_tokens:
                     self._mark_store_prefix_emitted(req_id, target_tokens)
                     continue
-                store_prefixes = self._radix_select_store_prefixes(match)
-                if not store_prefixes:
-                    continue
-                aligned_ranges = self._radix_build_aligned_ranges(match)
-                ranges_by_hash = {
-                    h: (idx, start, end) for idx, start, end, h in aligned_ranges
-                }
-                for end_idx, hash_hex in store_prefixes:
-                    if not self._should_emit_store_prefix(req_id, end_idx):
-                        continue
-                    if available_tokens and end_idx > available_tokens:
-                        continue
-                    folder_abs = os.path.join(self._storage_path, hash_hex)
-                    if self._radix_chunked_storage:
-                        ranged = ranges_by_hash.get(hash_hex)
-                        if ranged is None:
-                            continue
-                        _, start, end = ranged
-                        if available_tokens and end > available_tokens:
-                            continue
-                        if end <= start:
-                            continue
-                        meta.add_request(
-                            req_id=req_id,
-                            token_ids=raw_tokens_full[:end_idx],
-                            block_ids=block_ids_full,
-                            block_size=self._block_size,
-                            is_store=True,
-                            mm_hashes=mm_hashes_full,
-                            folder_abs=folder_abs,
-                            radix_chunk_ranges=[(start, end, hash_hex)],
-                        )
-                        self._mark_store_prefix_emitted(req_id, end_idx)
-                    else:
-                        meta.add_request(
-                            req_id=req_id,
-                            token_ids=raw_tokens_full[:end_idx],
-                            block_ids=block_ids_full,
-                            block_size=self._block_size,
-                            is_store=True,
-                            mm_hashes=mm_hashes_full,
-                            folder_abs=folder_abs,
-                        )
-                        self._mark_store_prefix_emitted(req_id, end_idx)
+                self._add_radix_stores(
+                    meta, req_id, raw_tokens_full, block_ids_full, mm_hashes_full, match,
+                    min(available_tokens, target_tokens),
+                )
 
         for req_id in emitted_load_req_ids:
             self._requests_need_load.pop(req_id, None)
@@ -2057,6 +2085,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if not self._async_store_pending_req_ids:
                 return
         with self._async_store_finalizer_lock:
+            if self._closing.is_set():
+                return
             thread = self._async_store_finalizer_thread
             if thread is not None and thread.is_alive():
                 return
@@ -2070,7 +2100,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
     def _async_store_finalizer_loop(self) -> None:
         try:
-            while True:
+            while not self._closing.is_set():
                 with self._async_store_lock:
                     has_pending = bool(self._async_store_pending_req_ids)
                 if not has_pending:
@@ -2081,7 +2111,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     done = self._poll_async_store_completion(block=True)
                 if done:
                     continue
-                time.sleep(0.01)
+                self._closing.wait(0.01)
         finally:
             with self._async_store_finalizer_lock:
                 if self._async_store_finalizer_thread is threading.current_thread():
@@ -2123,11 +2153,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return False
 
         self._flush_storage_writes()
-        paths = [path for entries in manifests.values() for path, *_ in entries.values()]
-        offsets = self._lookup_write_offsets(paths)
+        paths = [path for entries in manifests.values()
+                 for path, offset, *_ in entries.values() if offset is None]
+        offsets = self._lookup_write_offsets(paths) if paths else {}
         for folder_rel, entries in manifests.items():
             folder_abs = os.path.join(self._storage_path, folder_rel)
-            for layer, (path, _, _, fmt) in entries.items():
+            for layer, (path, confirmed, _, fmt) in entries.items():
+                if confirmed is not None:
+                    continue
                 info = offsets.get(path)
                 if info is None:
                     if folder_abs in pending:
@@ -2136,8 +2169,13 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 offset, size = info
                 entries[layer] = path, offset, size, fmt
                 self._cache_offset_meta_info(path, (offset, size, fmt))
-        self._flush_offset_manifests(manifests)
-        self._publish_pending_hashes(pending)
+        # Use only the detached snapshot, after the queue has acknowledged
+        # all offsets. The next forward may already be filling live maps.
+        if getattr(self, "_batch_publish", False) and getattr(self, "_expected_append_layers", None):
+            self._publish_append_batch(pending, manifests)
+        else:
+            self._flush_offset_manifests(manifests)
+            self._publish_pending_hashes(pending)
         return True
 
     def _poll_async_store_completion(self, block: bool = False) -> bool:
@@ -2754,7 +2792,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         """Build aligned slot-mapping ranges per sparse radix checkpoint.
 
         Returns list of (chunk_index, start, end, hash_hex) where start/end
-        are aligned to block_size and refer to indices in slot_mapping.
+        are block-aligned global prefix coordinates.
         """
         ranges: list[tuple[int, int, int, str]] = []
         checkpoint_indices = self._radix_checkpoint_indices(len(match.chunk_ends))
@@ -3028,7 +3066,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         return arr.tobytes()
 
     def _update_pending_meta(
-        self, folder_abs: str, num_tokens: int, file_size: int, ok: bool
+        self, folder_abs: str, num_tokens: int, file_size: int, ok: bool,
+        rel_path: Optional[str] = None,
     ) -> None:
         if self._v1_meta is None:
             return
@@ -3041,6 +3080,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     failed=False,
                 )
                 self._pending_meta[folder_abs] = entry
+            if rel_path and getattr(self, "_expected_append_layers", None):
+                name = os.path.splitext(os.path.basename(rel_path))[0]
+                if name in entry.layer_paths or num_tokens != entry.num_tokens:
+                    entry.failed = True
+                entry.layer_paths[name] = rel_path
             entry.num_tokens = max(entry.num_tokens, int(num_tokens or 0))
             entry.total_size += int(file_size or 0)
             if not ok:
@@ -3136,24 +3180,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         trace_reqs = ",".join(trace_req_ids)
         upload_start = time.perf_counter()
         total_bytes = sum(len(rec.data) for rec in buffered)
-        upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
-        results: Optional[list[bool]] = None
         with self._storage_request_trace(trace_req_ids):
-            if callable(upload_batch_fn):
-                try:
-                    results = upload_batch_fn(
-                        [(rec.rel_path, rec.data) for rec in buffered]
-                    )
-                except Exception:
-                    results = None
-            if results is None or len(results) != len(buffered):
-                results = []
-                for rec in buffered:
-                    try:
-                        ok = self._v1_storage.upload(rec.rel_path, rec.data)
-                    except Exception:
-                        ok = False
-                    results.append(ok)
+            results, infos = self._upload_write_batch(
+                [(rec.rel_path, rec.data) for rec in buffered]
+            )
         upload_ms = (time.perf_counter() - upload_start) * 1000.0
         _ttft_log(
             "request_store_buffered_upload",
@@ -3165,12 +3195,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             elapsed_ms=f"{upload_ms:.3f}",
         )
 
-        merged: dict[str, tuple[int, int, bool]] = {}
-        offsets = self._lookup_write_offsets(
-            [rec.rel_path for rec, ok in zip(buffered, results) if ok]
-        )
-        for rec, ok in zip(buffered, results):
-            if not ok:
+        for rec, ok, offset_info in zip(buffered, results, infos):
+            if not ok and not getattr(self._v1_storage, "asynchronous_append", False):
                 try:
                     os.makedirs(rec.folder_abs, exist_ok=True)
                     filename = os.path.join(
@@ -3182,7 +3208,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     pass
             fmt = "raw" if rec.rel_path.endswith(".kvbin") else "safetensors"
             layer_name = os.path.splitext(os.path.basename(rec.rel_path))[0]
-            offset_info = offsets.get(rec.rel_path) if ok else None
             if offset_info is not None:
                 if self._offset_meta_legacy_write:
                     self._store_offset_meta(
@@ -3205,19 +3230,46 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     len(rec.data) if offset_info is None else int(offset_info[1]),
                     fmt,
                 )
-            entry = merged.get(rec.folder_abs)
-            if entry is None:
-                merged[rec.folder_abs] = (rec.num_tokens, len(rec.data), ok)
-            else:
-                prev_tokens, prev_size, prev_ok = entry
-                merged[rec.folder_abs] = (
-                    max(prev_tokens, rec.num_tokens),
-                    prev_size + len(rec.data),
-                    prev_ok and ok,
-                )
+            self._update_pending_meta(
+                rec.folder_abs, rec.num_tokens, len(rec.data), ok, rec.rel_path
+            )
 
-        for folder_abs, (num_tokens, total_size, ok) in merged.items():
-            self._update_pending_meta(folder_abs, num_tokens, total_size, ok)
+    def _upload_write_batch(
+        self, items: list[tuple[str, bytes]]
+    ) -> tuple[list[bool], list[Optional[tuple[int, int]]]]:
+        """Keep each append's result paired with its own offset, including aliases."""
+        storage = self._v1_storage
+        confirmed = getattr(storage, "upload_batch_with_info", None)
+        if getattr(storage, "asynchronous_append", False) and callable(confirmed):
+            try:
+                infos = confirmed(items)
+            except Exception:
+                logger.exception("Could not confirm append batch")
+                infos = [None] * len(items)
+            if infos is not None:
+                if len(infos) != len(items):
+                    return [False] * len(items), [None] * len(items)
+                return [info is not None for info in infos], infos
+
+        upload_batch = getattr(storage, "upload_batch", None)
+        try:
+            results = upload_batch(items) if callable(upload_batch) else None
+        except Exception:
+            results = None
+        if results is None or len(results) != len(items):
+            results = []
+            for path, data in items:
+                try:
+                    results.append(storage.upload(path, data))
+                except Exception:
+                    results.append(False)
+        offsets = {}
+        if not self._append_write_handoff:
+            offsets = self._lookup_write_offsets(
+                [path for (path, _), ok in zip(items, results) if ok]
+            )
+        return results, [offsets.get(path) if ok else None
+                         for (path, _), ok in zip(items, results)]
 
     def _lookup_write_offsets(
         self, paths: list[str]
@@ -3258,17 +3310,94 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             with self._offset_manifest_lock:
                 self._offset_manifest_pending.clear()
             return
+        if (
+            getattr(self, "_batch_publish", False)
+            and not self._async_store_publish
+            and getattr(self, "_expected_append_layers", None)
+        ):
+            self._finalize_append_batch()
+            return
         self._flush_offset_manifests()
         with self._pending_meta_lock:
             pending = dict(self._pending_meta)
             self._pending_meta.clear()
         self._publish_pending_hashes(pending)
 
+    def _finalize_append_batch(self) -> None:
+        """Synchronous only. All save futures have completed before the snapshot."""
+        with self._pending_meta_lock:
+            pending = self._pending_meta
+            self._pending_meta = {}
+        with self._offset_manifest_lock:
+            manifests = self._offset_manifest_pending
+            self._offset_manifest_pending = {}
+        self._publish_append_batch(pending, manifests)
+
+    def _publish_append_batch(self, pending, manifests) -> None:
+        """Validate a completed snapshot and publish only whole segments."""
+        ready = []
+        rejected = {}
+        expected = self._expected_append_layers
+        for folder, entry in pending.items():
+            rel = os.path.basename(folder)
+            manifest = manifests.get(rel, {})
+            if (
+                entry.failed or entry.layer_paths.keys() != expected
+                or manifest.keys() != expected
+                or any(path != entry.layer_paths[layer] or offset is None
+                       or size is None or size <= 0
+                       for layer, (path, offset, size, _) in manifest.items())
+            ):
+                entry.failed = True
+                rejected[folder] = entry
+                continue
+            ready.append((
+                folder, entry.num_tokens, entry.total_size,
+                self._offset_manifest_key(rel), self._encode_offset_manifest(manifest),
+            ))
+
+        for start in range(0, len(ready), 32):
+            batch = ready[start : start + 32]
+            try:
+                self._v1_meta.mark_batch_stored(batch)
+            except Exception:
+                logger.exception("Could not confirm append metadata transaction")
+                for folder, *_ in batch:
+                    pending[folder].failed = True
+                    rejected[folder] = pending[folder]
+            else:
+                for folder, *_ in batch:
+                    rel = os.path.basename(folder)
+                    self._cache_offset_manifest(rel, manifests[rel])
+                    if hasattr(self, "_writing_meta_lock"):
+                        with self._writing_meta_lock:
+                            self._writing_meta_marked.discard(folder)
+        if rejected:
+            # Invalidate local hints and release reservations for a full retry.
+            with self._offset_manifest_lock:
+                for folder in rejected:
+                    self._offset_manifest_cache.pop(os.path.basename(folder), None)
+            with self._offset_meta_cache_lock:
+                for entry in rejected.values():
+                    for path in entry.layer_paths.values():
+                        self._offset_meta_cache.pop(path, None)
+            self._publish_pending_hashes(rejected)
+
     def _publish_pending_hashes(self, pending: dict[str, _PendingMeta]) -> None:
         if self._v1_meta is None:
             return
+        expected = getattr(self, "_expected_append_layers", None)
         for folder_abs, entry in pending.items():
-            if entry.failed:
+            if entry.failed or (expected and entry.layer_paths.keys() != expected):
+                # Retry all layers together. A successful sibling of a failed
+                # write must not permanently suppress the next complete batch.
+                if entry.layer_paths:
+                    with self._pending_write_lock:
+                        for path in entry.layer_paths.values():
+                            if self._write_committed_tokens.get(path) == entry.num_tokens:
+                                self._write_committed_tokens.pop(path)
+                    with self._pending_store_lock:
+                        self._pending_store_revision += 1
                 continue
             try:
                 self._v1_meta.mark_hash_stored(
@@ -4006,6 +4135,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         kv_cache: torch.Tensor,
         kv_cache_layer: torch.Tensor,
         expected_tokens: Optional[int] = None,
+        defer_copy: bool = False,
     ) -> torch.Tensor:
         if expected_tokens is not None:
             try:
@@ -4022,6 +4152,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             kv_cache = kv_cache[-expected:, ...]
                 except Exception:
                     pass
+        if defer_copy and kv_cache.device.type == "cpu" and kv_cache.dtype == kv_cache_layer.dtype:
+            return kv_cache
         try:
             kv_cache = kv_cache.to(
                 device=kv_cache_layer.device, dtype=kv_cache_layer.dtype
@@ -4032,6 +4164,138 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             except Exception:
                 pass
         return kv_cache
+
+    def _stage_raw_layer(
+        self,
+        layer: torch.Tensor,
+        slots: torch.Tensor,
+        ranges: list[tuple[int, int, str]],
+        records: list[Optional[bytes]],
+        staging: _SaveStagingSlot,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Pack exact raw K/V payloads in slot order. Do not modify the destination."""
+        dtype_code = self._RAW_DTYPES.get(layer.dtype)
+        flash = packed_kv.enabled()
+        if (
+            dtype_code is None
+            or layer.ndim < 4
+            or (not flash and layer.shape[0] != 2)
+            or slots.device.type != "cpu"
+            or slots.ndim != 1
+            or len(records) != len(ranges)
+            or not ranges
+        ):
+            return None
+        if flash:
+            pages, page_size, heads, dim = packed_kv.geometry(layer)
+            capacity = pages * page_size
+            width = heads * dim
+            # Keep the physical strides, including vLLM's transposed NHD view.
+            view = layer
+        else:
+            capacity = layer.shape[1] * layer.shape[2]
+            width = layer.numel() // (2 * capacity)
+            try:
+                view = layer.view(2, capacity, width)
+            except RuntimeError:
+                return None
+        count = slots.numel()
+        if (
+            not 0
+            < count
+            <= min(capacity, staging.host_slots.numel(), staging.slots.numel())
+        ):
+            return None
+        row_bytes = width * layer.element_size()
+        size = 2 * count * row_bytes
+        if size > min(staging.host.nbytes, staging.device.nbytes):
+            return None
+        if flash:
+            if slots.dtype not in (torch.int32, torch.int64):
+                raise TypeError("expected integer DKV slots")
+            if int(slots.min()) < 0 or int(slots.max()) >= capacity:
+                raise IndexError("DKV slot outside page pool")
+        # Avoid a tensor allocation and an unaligned frombuffer() per record.
+        # NumPy copies the two runs of bytes without holding the Python GIL.
+        import numpy as np
+
+        host = staging.host[:size].view(2, count, row_bytes).numpy()
+        cursor = 0
+        for (start, end, _), data in zip(ranges, records):
+            if start != cursor or not start < end <= count or data is None:
+                return None
+            header = self._RAW_HEADER.pack(
+                self._RAW_MAGIC, self._RAW_VERSION, dtype_code, 3
+            )
+            header += struct.pack("<III", 2, end - start, width)
+            if len(data) != len(header) + 2 * (
+                end - start
+            ) * row_bytes or not data.startswith(header):
+                return None
+            raw = np.frombuffer(data, dtype=np.uint8, offset=len(header))
+            host[:, start:end, :] = raw.reshape(2, end - start, row_bytes)
+            cursor = end
+        if cursor != count:
+            return None
+        indices = staging.host_slots[:count]
+        indices.copy_(slots)
+        return (
+            view,
+            staging.host[:size].view(layer.dtype).view(2, count, width),
+            indices,
+        )
+
+    def _inject_raw_layer(
+        self,
+        layer: torch.Tensor,
+        req: _ReqMeta,
+        ranges: list[tuple[int, int, str]],
+        records: list[Optional[bytes]],
+        attn_metadata: Any,
+    ) -> bool:
+        if (
+            not self._pinned_layer_load
+            or not layer.is_cuda
+            or not self._save_staging_enabled
+            or _is_mla_attention_metadata(attn_metadata)
+        ):
+            return False
+        # One fixed slot per load worker, isolated from saves.
+        try:
+            staging = self._load_staging_pool.popleft()
+        except IndexError:
+            return False
+        reusable = True
+        try:
+            if staging.device.device != layer.device:
+                return False
+            with torch.inference_mode():
+                packed = self._stage_raw_layer(
+                    layer, req.slot_mapping, ranges, records, staging
+                )
+                if packed is None:
+                    return False
+                view, host, indices = packed
+                reusable = False
+                with torch.cuda.stream(staging.stream):
+                    buf = staging.device[: host.nbytes].view(layer.dtype).view_as(host)
+                    device_slots = staging.slots[: indices.numel()]
+                    device_slots.copy_(indices, non_blocking=True)
+                    buf.copy_(host, non_blocking=True)
+                    if packed_kv.enabled():
+                        packed_kv.inject(view, buf, device_slots)
+                    else:
+                        device_slots.clamp_(0, view.shape[1] - 1)
+                        view.index_copy_(1, device_slots, buf)
+                    staging.copied.record()
+                # A completed layer future guarantees visibility to attention
+                # and permits both halves of the staging slot to be reused.
+                staging.copied.synchronize()
+                reusable = True
+            return True
+        finally:
+            if reusable:
+                self._load_staging_pool.append(staging)
 
     def _load_and_inject(
         self,
@@ -4062,6 +4326,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             and req.radix_chunk_ranges
         ):
             chunks: list[tuple[int, int, torch.Tensor]] = []
+            budget = self._packed_load_bytes
             valid_ranges = [
                 (start, end, hash_hex)
                 for start, end, hash_hex in req.radix_chunk_ranges
@@ -4101,6 +4366,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                                 kv_raw,
                                 kv_cache_layer,
                                 expected_tokens=end - start,
+                                defer_copy=bool(budget),
                             )
                         )
                         preload_hits += 1
@@ -4170,6 +4436,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             kv_raw,
                             kv_cache_layer,
                             expected_tokens=end - start,
+                            defer_copy=bool(budget),
                         )
 
                 rel_paths = [spec[3] for spec in direct_specs]
@@ -4185,6 +4452,30 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     except Exception:
                         raw_list = None
                 if raw_list is not None and len(raw_list) == len(direct_specs):
+                    if (
+                        not loaded_by_range and not offset_specs
+                        and len(direct_specs) == len(valid_ranges)
+                        and all(spec[4] == "raw" and spec[:3] == span
+                                for spec, span in zip(direct_specs, valid_ranges))
+                    ):
+                        inject_start = time.perf_counter()
+                        if self._inject_raw_layer(
+                            kv_cache_layer, req, valid_ranges, raw_list, attn_metadata
+                        ):
+                            self._trace_pipeline("load_end_chunked", layer_name, req)
+                            _ttft_log(
+                                "load_and_inject",
+                                req=req.req_id,
+                                layer=layer_name,
+                                result="ok_packed",
+                                chunks=len(valid_ranges),
+                                tokens=int(req.slot_mapping.numel()),
+                                batch_meta_ms=f"{batch_meta_ms:.3f}",
+                                batch_download_ms=f"{batch_download_ms:.3f}",
+                                inject_ms=f"{(time.perf_counter() - inject_start) * 1000.0:.3f}",
+                                elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                            )
+                            return
                     for (start, end, hash_hex, _rel_path, fmt), raw in zip(
                         direct_specs, raw_list
                     ):
@@ -4205,6 +4496,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                             kv_raw,
                             kv_cache_layer,
                             expected_tokens=end - start,
+                            defer_copy=bool(budget),
                         )
 
             for start, end, hash_hex in valid_ranges:
@@ -4246,13 +4538,26 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     pos = hi
                 if pos != req.slot_mapping.numel():
                     raise RuntimeError("DKV incomplete slot coverage")
-            for start, end, kv_chunk in chunks:
-                _inject_kv_into_layer(
-                    kv_cache_layer,
-                    kv_chunk,
-                    req.slot_mapping[start:end],
-                    attn_metadata,
+            batched = bool(budget) and all(
+                x.device.type == "cpu" and x.dtype == kv_cache_layer.dtype
+                for _, _, x in chunks
+            )
+            if batched:
+                transfers = packed_kv.inject_chunks(
+                    kv_cache_layer, chunks, req.slot_mapping, budget
                 )
+            else:
+                transfers = len(chunks)
+                for start, end, kv_chunk in chunks:
+                    # A direct-read fallback may have already moved some ranges.
+                    if budget:
+                        kv_chunk = kv_chunk.to(kv_cache_layer.device)
+                    _inject_kv_into_layer(
+                        kv_cache_layer,
+                        kv_chunk,
+                        req.slot_mapping[start:end],
+                        attn_metadata,
+                    )
             inject_ms = (time.perf_counter() - inject_start) * 1000.0
             self._trace_pipeline("load_end_chunked", layer_name, req)
             _ttft_log(
@@ -4260,6 +4565,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 req=req.req_id,
                 layer=layer_name,
                 result="ok_chunked",
+                batched=int(batched),
+                inject_groups=transfers,
+                workers=self._async_load_workers,
                 chunks=len(chunks),
                 tokens=int(req.slot_mapping.numel()),
                 stage_wait_ms=f"{stage_wait_ms:.3f}",
@@ -4522,6 +4830,45 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             if reserved <= num_tokens:
                 self._write_reserved_tokens.pop(rel_path, None)
 
+    def _store_prefix_end(self, req: _ReqMeta) -> int:
+        if not getattr(req, "store_slots_local", False):
+            return int(req.slot_mapping.numel())
+        ranges = req.radix_chunk_ranges
+        if not (self._radix_enable and self._radix_chunked_storage and req.is_store
+                and ranges and len(ranges) == 1):
+            raise ValueError("local STORE requires one radix chunk")
+        start, end, digest = ranges[0]
+        if (not digest or req.folder_abs != os.path.join(self._storage_path, digest)
+                or not 0 <= start < end or start % self._block_size or end % self._block_size
+                or req.token_ids.numel() != end - start
+                or req.slot_mapping.numel() != end - start):
+            raise ValueError("inconsistent local STORE range, folder or tensor length")
+        return end
+
+    def _store_slots(self, req: _ReqMeta) -> torch.Tensor:
+        if getattr(req, "store_slots_local", False):
+            self._store_prefix_end(req)
+            return req.slot_mapping
+        if (self._radix_chunked_storage and self._radix_enable and req.is_store
+                and req.radix_chunk_ranges):
+            start, end, _ = req.radix_chunk_ranges[0]
+            return req.slot_mapping[start:end]
+        return req.slot_mapping
+
+    def _validate_local_slots(
+        self, req: _ReqMeta, layer: torch.Tensor, attn_metadata: Any
+    ) -> None:
+        if not getattr(req, "store_slots_local", False):
+            return
+        axis = 0 if _is_mla_attention_metadata(attn_metadata) else 1
+        # flash026 uses [page, head, slot, K|V], also for strided views.
+        pages, page_size = (packed_kv.geometry(layer)[:2] if packed_kv.enabled()
+                            else layer.shape[axis:axis + 2])
+        capacity = pages * page_size
+        low, high = torch.aminmax(req.slot_mapping)
+        if req.slot_mapping.numel() > capacity or low.item() < 0 or high.item() >= capacity:
+            raise ValueError("local STORE references an unallocated physical slot")
+
     def _build_layer_write_plan(
         self,
         layer_name: str,
@@ -4529,6 +4876,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         attn_metadata: Any,
         req: _ReqMeta,
     ) -> Optional[_LayerWritePlan]:
+        num_tokens = self._store_prefix_end(req)
+        self._validate_local_slots(req, kv_layer, attn_metadata)
         folder_abs = req.folder_abs or self._generate_foldername_debug(
             req.token_ids, req.mm_hashes, create_folder=False
         )
@@ -4554,10 +4903,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         folder_rel = os.path.basename(folder_abs)
         fmt = self._radix_serialize_format
         rel_path = os.path.join(folder_rel, f"{layer_name}{self._get_kv_ext(fmt)}")
-        try:
-            num_tokens = int(req.slot_mapping.numel())
-        except Exception:
-            num_tokens = 0
         if self._reserve_write_progress(rel_path, num_tokens):
             _ttft_log(
                 "write_plan_skip",
@@ -4611,16 +4956,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         return self._build_layer_write_task_from_plan(plan)
 
     def _plan_slot_mapping(self, plan: _LayerWritePlan) -> torch.Tensor:
-        req = plan.req
-        if (
-            self._radix_chunked_storage
-            and self._radix_enable
-            and req.is_store
-            and req.radix_chunk_ranges
-        ):
-            start, end, _hash_hex = req.radix_chunk_ranges[0]
-            return req.slot_mapping[start:end] if end > start else req.slot_mapping[:0]
-        return req.slot_mapping
+        return self._store_slots(plan.req)
 
     def _build_layer_write_task_from_plan(
         self, plan: _LayerWritePlan, staged: Optional[torch.Tensor] = None
@@ -4864,22 +5200,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         trace_reqs = ",".join(trace_req_ids)
         upload_start = time.perf_counter()
         total_bytes = sum(len(task.data) for task in tasks)
-        upload_batch_fn = getattr(self._v1_storage, "upload_batch", None)
-        results: Optional[list[bool]] = None
         with self._storage_request_trace(trace_req_ids):
-            if callable(upload_batch_fn):
-                try:
-                    results = upload_batch_fn([(t.rel_path, t.data) for t in tasks])
-                except Exception:
-                    results = None
-            if results is None or len(results) != len(tasks):
-                results = []
-                for task in tasks:
-                    try:
-                        ok = self._v1_storage.upload(task.rel_path, task.data)
-                    except Exception:
-                        ok = False
-                    results.append(ok)
+            results, infos = self._upload_write_batch(
+                [(task.rel_path, task.data) for task in tasks]
+            )
         upload_ms = (time.perf_counter() - upload_start) * 1000.0
         _ttft_log(
             "request_store_upload_batch",
@@ -4891,20 +5215,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             elapsed_ms=f"{upload_ms:.3f}",
         )
 
-        offsets = {}
-        if not self._append_write_handoff:
-            offsets = self._lookup_write_offsets(
-                [task.rel_path for task, ok in zip(tasks, results) if ok]
-            )
-        for task, ok in zip(tasks, results):
+        for task, ok, offset_info in zip(tasks, results, infos):
             self._update_pending_meta(
                 task.folder_abs,
                 task.num_tokens,
                 len(task.data),
                 ok,
+                task.rel_path,
             )
             if ok:
-                offset_info = offsets.get(task.rel_path)
                 if offset_info is not None:
                     if self._offset_meta_legacy_write:
                         self._store_offset_meta(
@@ -4929,6 +5248,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._mark_write_progress_committed(task.rel_path, task.num_tokens)
                 continue
             self._release_write_progress(task.rel_path, task.num_tokens)
+            if getattr(self._v1_storage, "asynchronous_append", False):
+                continue  # A standalone file cannot satisfy an append-log retry.
             filename = self._generate_filename_debug(
                 task.layer_name,
                 task.token_ids,
@@ -4963,7 +5284,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         prof_start = time.perf_counter() if self._radix_profile else 0.0
         prof_extract_start = prof_start
-        chunk_slot_mapping = req.slot_mapping
+        num_tokens = self._store_prefix_end(req)
+        self._validate_local_slots(req, kv_layer, attn_metadata)
+        chunk_slot_mapping = self._store_slots(req)
         folder_abs = req.folder_abs or self._generate_foldername_debug(
             req.token_ids, req.mm_hashes, create_folder=False
         )
@@ -4977,7 +5300,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             start, end, hash_hex = req.radix_chunk_ranges[0]
             if end <= start:
                 return
-            chunk_slot_mapping = req.slot_mapping[start:end]
             folder_abs = os.path.join(self._storage_path, hash_hex)
             try:
                 chunk_info = f"chunk=[{start},{end})"
@@ -5003,10 +5325,6 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             req.is_store,
         )
         prof_serialize_end = time.perf_counter() if self._radix_profile else 0.0
-        try:
-            num_tokens = int(req.slot_mapping.numel())
-        except Exception:
-            num_tokens = 0
 
         if self._v1_storage is not None and data is not None:
             if self._radix_buffered_writes and req.req_id:
@@ -5024,13 +5342,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     offset_info = None
                     upload_start = time.perf_counter()
                     with self._storage_request_trace(req.req_id):
-                        if self._radix_offset_meta and self._v1_meta is not None:
-                            try:
-                                offset_info = self._v1_storage.upload_with_info(
-                                    rel_path, data
-                                )
-                            except Exception:
-                                offset_info = None
+                        async_append = getattr(self._v1_storage, "asynchronous_append", False)
+                        if async_append:
+                            results, infos = self._upload_write_batch([(rel_path, data)])
+                            ok, offset_info = results[0], infos[0]
+                        elif self._radix_offset_meta and self._v1_meta is not None:
+                            offset_info = self._v1_storage.upload_with_info(rel_path, data)
                         if offset_info is not None:
                             ok = True
                             if self._offset_meta_legacy_write:
@@ -5046,7 +5363,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                                 rel_path,
                                 (int(offset_info[0]), int(offset_info[1]), fmt),
                             )
-                        else:
+                        elif not async_append:
                             ok = self._v1_storage.upload(rel_path, data)
                     _ttft_log(
                         "request_store_upload",
@@ -5070,9 +5387,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         file_size if offset_info is None else int(offset_info[1]),
                         fmt,
                     )
-                self._update_pending_meta(folder_abs, num_tokens, file_size, ok)
+                self._update_pending_meta(folder_abs, num_tokens, file_size, ok, rel_path)
 
-                if not ok:
+                if not ok and not getattr(self._v1_storage, "asynchronous_append", False):
                     filename = self._generate_filename_debug(
                         layer_name,
                         req.token_ids,
@@ -5097,16 +5414,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if data is None:
                     raise RuntimeError("serialization failed")
                 with open(filename, "wb") as f:
-                    f.write(data)
+                    ok = f.write(data) == len(data)
             except Exception:
-                pass
+                ok = False
             prof_upload_end = time.perf_counter() if self._radix_profile else 0.0
             file_size = 0
             try:
                 file_size = int(os.path.getsize(filename))
             except Exception:
                 file_size = 0
-            self._update_pending_meta(folder_abs, num_tokens, file_size, True)
+            self._update_pending_meta(folder_abs, num_tokens, file_size, ok, rel_path)
 
         if self._radix_profile:
             self._radix_profile_count += 1
@@ -5195,6 +5512,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             len(selected),
         )
         for m in selected:
+            if self._closing.is_set():
+                return
             folder_abs = getattr(m, "file_path", None)
             if not folder_abs:
                 continue
@@ -5657,4 +5976,6 @@ def init_v1_engine(vllm_config: Any, role: Any = None) -> V1KVEngineImpl:
 
 def destroy_v1_engine() -> None:
     global _CORE_SINGLETON
-    _CORE_SINGLETON = None
+    core, _CORE_SINGLETON = _CORE_SINGLETON, None
+    if core is not None:
+        core.close()

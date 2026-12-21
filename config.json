@@ -36,6 +36,7 @@
     "radix_append_storage": true,
     "radix_append_layout": "per_layer",
     "radix_append_async": true,
+    "radix_append_write_workers": 4,
     "radix_append_flush": false,
     "radix_buffered_writes": true,
     "radix_serialize_format": "raw",

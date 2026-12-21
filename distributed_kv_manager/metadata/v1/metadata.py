@@ -137,6 +137,38 @@ class V1MetadataClient:
         capsule_id: Optional[str] = None,
         frontier_version: int = 0,
     ) -> None:
+        meta, state = self._stored_metadata(
+            folder_abs, num_tokens, file_size, readiness, capsule_id, frontier_version
+        )
+        self.put_metadata(meta)
+        self.put_frontier_state(folder_abs, state)
+        self._set_cached_hash_exists(folder_abs, True)
+
+    def mark_batch_stored(
+        self, records: list[tuple[str, int, int, str, bytes]]
+    ) -> None:
+        """Commit manifests, metadata and readiness in the same transaction."""
+        items = []
+        for folder, tokens, size, manifest_key, manifest in records:
+            meta, state = self._stored_metadata(folder, tokens, size)
+            items.extend([
+                (manifest_key, manifest),
+                (folder, meta.pack()),
+                (self._frontier_state_key(folder), self._encode_json(state)),
+            ])
+        self._manager.put_raw_transaction(items)
+        for folder, *_ in records:
+            self._set_cached_hash_exists(folder, True)
+
+    def _stored_metadata(
+        self,
+        folder_abs: str,
+        num_tokens: int,
+        file_size: int,
+        readiness: str = "FULL_READY",
+        capsule_id: Optional[str] = None,
+        frontier_version: int = 0,
+    ) -> tuple[KVMetadata, dict[str, Any]]:
         now = int(time.time())
         expire = int(self._default_expire or 0)
         session_id = b"v1_external_kv__"
@@ -158,19 +190,14 @@ class V1MetadataClient:
             ext_data=b"",
             ext_data_len=0,
         )
-        self.put_metadata(meta)
-        self.put_frontier_state(
-            folder_abs,
-            {
-                "readiness": str(readiness),
-                "capsule_id": None if capsule_id is None else str(capsule_id),
-                "frontier_version": int(frontier_version),
-                "num_tokens": int(num_tokens),
-                "file_size": int(file_size),
-                "updated_at": now,
-            },
-        )
-        self._set_cached_hash_exists(folder_abs, True)
+        return meta, {
+            "readiness": str(readiness),
+            "capsule_id": None if capsule_id is None else str(capsule_id),
+            "frontier_version": int(frontier_version),
+            "num_tokens": int(num_tokens),
+            "file_size": int(file_size),
+            "updated_at": now,
+        }
 
     def mark_hash_writing(
         self,

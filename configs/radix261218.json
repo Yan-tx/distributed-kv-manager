@@ -1,0 +1,63 @@
+{
+  "kv_transfer_config": {
+    "use_v1": true,
+    "storage_type": "v1_layered",
+    "storage_dir": "/kvcache",
+    "etcd_endpoints": [
+      "127.0.0.1:2379"
+    ],
+    "enable_ssd_caching": false,
+    "ssd_cache_dir": "/tmp/ssd_cache",
+    "enable_prefetch": false,
+    "v1_prefetch_top_k": 10,
+    "cache_mode": "none",
+    "mem_cache_capacity_gb": 8,
+    "kv_expire_time": 86400,
+    "cleanup_interval": 3600,
+    "crail_dir": "./crail_kvcache",
+    "local_dir": "/kvcache_v1/local",
+    "dkv_storage_path": "/kvcache/v1",
+    "store_after_prefill": true,
+    "remote_dir": "/kvcache_v1/remote",
+    "remote_backend_type": "local",
+    "layer_split_front": 0,
+    "layer_stage_remote_to_local": false,
+    "extra_config": {
+      "min_store_tokens": 1
+    },
+    "radix_enable": true,
+    "radix_chunk_strategy": "fixed",
+    "radix_chunk_tokens": 256,
+    "radix_chunk_min_tokens": 256,
+    "radix_chunk_max_tokens": 256,
+    "radix_chunk_boundary_detect": "token_id",
+    "radix_chunk_boundary_mode": "paragraph_first",
+    "radix_chunk_boundary_pick": "near_min",
+    "radix_append_storage": true,
+    "radix_append_layout": "per_layer",
+    "radix_append_async": true,
+    "radix_append_write_workers": 4,
+    "radix_append_flush": false,
+    "radix_buffered_writes": true,
+    "radix_serialize_format": "raw",
+    "radix_offset_meta": true,
+    "radix_request_batch_io": true,
+    "v1_pinned_cpu_save": true,
+    "radix_store_every_n_chunks": 8,
+    "radix_chunk_punct_token_ids": {
+      "sentence_end_file": "configs/radix_sentence_end_token_ids.json",
+      "clause_file": "configs/radix_clause_token_ids.json",
+      "comma_file": "configs/radix_comma_token_ids.json"
+    },
+    "radix_store_intermediate": true,
+    "radix_chunked_storage": true,
+    "radix_compact_store_meta": true,
+    "v1_batch_publish": true,
+    "v1_async_save_workers": 6,
+    "v1_async_load_workers": 4,
+    "v1_async_stage_workers": 1,
+    "v1_pinned_layer_load": true
+  },
+  "rank": 0,
+  "local_rank": 0
+}

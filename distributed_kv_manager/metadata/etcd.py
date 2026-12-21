@@ -287,6 +287,7 @@ class KVMetadataManager:
         self.connection_pool = EtcdConnectionPool(endpoints)
         self.max_workers = max_workers
         self.thread_pool = ThreadPoolExecutor(max_workers=max_workers)
+        self.batch_reads = False
 
     def _execute_with_failover(self, operation, *args, **kwargs):
         """在可用的 etcd 端点上执行操作，失败自动切换。"""
@@ -348,6 +349,36 @@ class KVMetadataManager:
             return None
         return KVMetadata.unpack(value)
 
+    def _read_transaction(self, full_keys: list[str]) -> Optional[list[Optional[bytes]]]:
+        """Use bounded exact-key reads on one endpoint, preserving order and misses."""
+        if not self.batch_reads or len(self.endpoints) > 1 or len(full_keys) < 2:
+            return None
+        values = []
+        try:
+            client = self.connection_pool.get_connection()
+            for start in range(0, len(full_keys), 32):
+                keys = full_keys[start:start + 32]
+                if not self.endpoints:
+                    values.extend(client.get_many(keys))
+                    continue
+                ok, rows = client.transaction(
+                    compare=[], success=[client.transactions.get(k) for k in keys], failure=[]
+                )
+                if not ok or len(rows) != len(keys):
+                    return None
+                for key, row in zip(keys, rows):
+                    if not row:
+                        values.append(None)
+                    elif len(row) == 1 and row[0][1].key == key.encode():
+                        values.append(row[0][0])
+                    else:
+                        return None
+            return values
+        except Exception:
+            # Clients without transaction support and large responses retain
+            # the existing per-key read and failover behavior.
+            return None
+
     def get_metadata_batch(self, keys: list[str]) -> list[Optional[KVMetadata]]:
         """按逻辑 key 批量获取元数据，返回顺序与输入一致。"""
         if not keys:
@@ -356,14 +387,21 @@ class KVMetadataManager:
         clean_keys = [str(key).lstrip("/") for key in keys]
         full_keys = [f"{self.prefix}/{key}" for key in clean_keys]
 
-        def _get_one(client: Etcd3Client, full_key: str) -> Optional[KVMetadata]:
-            value, _ = client.get(full_key)
+        def _decode(value: Optional[bytes]) -> Optional[KVMetadata]:
             if value is None:
                 return None
             try:
                 return KVMetadata.unpack(value)
             except Exception:
                 return None
+
+        values = self._read_transaction(full_keys)
+        if values is not None:
+            return [_decode(value) for value in values]
+
+        def _get_one(client: Etcd3Client, full_key: str) -> Optional[KVMetadata]:
+            value, _ = client.get(full_key)
+            return _decode(value)
 
         try:
             client = self.connection_pool.get_connection()
@@ -400,6 +438,10 @@ class KVMetadataManager:
         clean_keys = [str(key).lstrip("/") for key in keys]
         full_keys = [f"{self.prefix}/{key}" for key in clean_keys]
 
+        values = self._read_transaction(full_keys)
+        if values is not None:
+            return values
+
         def _get_one(client: Etcd3Client, full_key: str) -> Optional[bytes]:
             value, _ = client.get(full_key)
             return value
@@ -419,6 +461,27 @@ class KVMetadataManager:
                 except Exception:
                     out.append(None)
             return out
+
+    def put_raw_transaction(self, items: list[tuple[str, bytes]]) -> None:
+        """Publish a bounded batch on a single configured etcd endpoint."""
+        if not self.endpoints:
+            # An empty endpoint list explicitly selects isolated test storage.
+            local = self.connection_pool.get_connection()
+            if MockEtcd3Client is not None and isinstance(local, MockEtcd3Client):
+                local.put_many([(f"{self.prefix}/{k.lstrip('/')}", v) for k, v in items])
+                return
+        if len(self.endpoints) != 1:
+            raise ValueError("transaction requires a single metadata endpoint")
+        if not items:
+            return
+        client = self.connection_pool.get_connection()
+        ops = [
+            client.transactions.put(f"{self.prefix}/{key.lstrip('/')}", value)
+            for key, value in items
+        ]
+        ok, _ = client.transaction(compare=[], success=ops, failure=[])
+        if not ok:
+            raise RuntimeError("etcd rejected metadata transaction")
 
     def put_raw(self, key: str, value: bytes, replicate: bool = True) -> None:
         """写入原始 bytes。用于 manifest 等非固定结构 metadata。"""
@@ -456,6 +519,7 @@ class KVMetadataManager:
 
     def delete_metadata(self, key: str, replicate: bool = True) -> None:
         """删除元数据。"""
+        key = key.lstrip("/")
         if not replicate:
 
             def _delete(client: Etcd3Client) -> None:

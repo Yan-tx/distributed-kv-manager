@@ -1,3 +1,5 @@
+> 当前版本和运行配置见 [vLLM 0.26 融合版说明](README-026.md)。
+
 # Distributed KV Manager
 
 Distributed KV Manager provides external KV cache storage and reload for LLM inference. The project currently supports both the legacy v0 engine path and the vLLM v1 external-cache path, with pluggable storage backends, ETCD metadata, background cleanup, layered local/remote storage, and radix-oriented v1 storage options.

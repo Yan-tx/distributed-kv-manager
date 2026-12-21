@@ -20,6 +20,9 @@ class V1Storage:
     def __init__(self, backend: AbstractStorage) -> None:
         self._backend = backend
 
+    def close(self) -> None:
+        self._backend.close()
+
     # Basic IO
     def upload(self, file_path: str, data: bytes) -> bool:
         return self._backend.upload(file_path, data)

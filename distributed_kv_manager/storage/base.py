@@ -60,6 +60,10 @@ class AbstractStorage(abc.ABC):
         """批量下载数据。"""
         return None
 
+    def close(self) -> None:
+        """Release worker threads and file handles owned by this backend."""
+        return None
+
     def flush(self) -> None:
         """刷新后端 pending 写入。默认后端无 pending 写入。"""
         return None

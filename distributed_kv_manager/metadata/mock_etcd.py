@@ -51,6 +51,27 @@ class MockEtcd3Client:
             conn.commit()
         return True
 
+    def put_many(self, pairs: list[tuple[str, bytes]]) -> None:
+        """One local transaction for the same publication tests as etcd."""
+        if self._use_memory:
+            with self._lock:
+                self._store.update(pairs)
+            return
+        with self._connect() as conn:
+            conn.executemany("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", pairs)
+
+    def get_many(self, keys: list[str]) -> list[bytes | None]:
+        """One bounded query, preserving duplicate keys, order and misses."""
+        if not keys:
+            return []
+        if self._use_memory:
+            with self._lock:
+                return [self._store.get(k) for k in keys]
+        placeholders = ",".join("?" for _ in keys)
+        with self._connect() as conn:
+            rows = dict(conn.execute(f"SELECT k,v FROM kv WHERE k IN ({placeholders})", keys))
+        return [rows.get(k) for k in keys]
+
     def get(self, key) -> Tuple[bytes | None, SimpleNamespace]:
         skey = self._normalize_key(key)
         if self._use_memory:

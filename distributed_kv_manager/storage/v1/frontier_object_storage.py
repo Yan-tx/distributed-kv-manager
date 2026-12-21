@@ -90,6 +90,9 @@ class FrontierObjectStorage(AbstractStorage):
             return fn(specs)
         return [self.download_by_offset(path, offset, size) for path, offset, size in specs]
 
+    def close(self) -> None:
+        self._backend.close()
+
     def flush(self) -> None:
         fn = getattr(self._backend, "flush", None)
         if callable(fn):

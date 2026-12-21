@@ -12,12 +12,14 @@ import logging
 import os
 import struct
 import threading
-import zlib
 import time
-from collections import deque
+import zlib
+from collections import OrderedDict, deque
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
-from collections import OrderedDict
-from typing import Optional, Tuple, Dict
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -43,12 +45,14 @@ class _AppendRecord:
     path_bytes: bytes
     data: bytes
     crc32: int
+    completion: Optional[Future[_RecordInfo]] = None
 
 
 class _FileState:
     def __init__(self, path: str) -> None:
         self.path = path
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.users = 0  # Includes callers waiting for the file lock.
         self.index: Dict[str, _RecordInfo] = {}
         self.dedupe: Dict[tuple[int, int], list[_RecordInfo]] = {}
         self.index_loaded = False
@@ -71,6 +75,7 @@ class RadixAppendStorage(AbstractStorage):
     ALIAS_MAGIC = b"AREF"
     ALIAS_STRUCT = struct.Struct("<4sQII")
     ALIAS_SIZE = ALIAS_STRUCT.size
+    WRITE_TIMEOUT_SECONDS = 30.0
     DATA_FILENAME = "__append__.kvlog"
 
     def __init__(
@@ -86,9 +91,14 @@ class RadixAppendStorage(AbstractStorage):
         batch_max_delay_ms: int = 5,
         layout: str = "per_layer",
         enable_dedupe: bool = False,
+        write_workers: int = 1,
     ) -> None:
         self.base_dir = base_dir
         self.is_append_storage = True
+        if isinstance(write_workers, bool) or not isinstance(write_workers, int) or write_workers < 1:
+            raise ValueError("radix_append_write_workers must be a positive integer")
+        if max_open_files < 1:
+            raise ValueError("max_open_files must be positive")
         self._max_open_files = max_open_files
         self._validate_crc = validate_crc
         self._fsync_writes = fsync_writes
@@ -107,17 +117,41 @@ class RadixAppendStorage(AbstractStorage):
         # alias record instead of writing the full payload again.
         self._enable_dedupe = bool(enable_dedupe) and self._layout == "per_layer"
         self._states: "OrderedDict[str, _FileState]" = OrderedDict()
-        self._states_lock = threading.Lock()
-        self._queue: deque[_AppendRecord] = deque()
-        self._queue_cv = threading.Condition()
+        self._states_cv = threading.Condition()
+        self._closed = False
+        # Each log has exactly one FIFO consumer. A shared lock makes submission
+        # of a mixed batch atomic with respect to other producers and close().
+        self.write_workers = write_workers if self._async_writes else 0
+        queue_lock = threading.Lock()
+        self._queue_cv = threading.Condition(queue_lock)
+        self._queues: list[deque[tuple[str, _AppendRecord]]] = [
+            deque() for _ in range(self.write_workers)
+        ]
+        self._ready = [threading.Condition(queue_lock) for _ in self._queues]
         self._stop_writer = False
         self._pending_async_records = 0
-        self._writer_thread: Optional[threading.Thread] = None
-        if self._async_writes:
-            self._writer_thread = threading.Thread(
-                target=self._writer_loop, name="radix-append-writer", daemon=True
-            )
-            self._writer_thread.start()
+        self._writer_threads: list[threading.Thread] = []
+        try:
+            for i in range(self.write_workers):
+                worker = threading.Thread(
+                    target=self._writer_loop, args=(i,),
+                    name=f"radix-append-writer-{i}", daemon=True,
+                )
+                worker.start()
+                self._writer_threads.append(worker)
+        except Exception:
+            self.close()
+            raise
+
+    def _writer_index(self, data_file: str) -> int:
+        if self.write_workers == 1:
+            return 0
+        if self._layout == "per_layer":
+            # Use the resolved log name, including the fallback layer. Two keys
+            # that map to the same file must never go to different queues.
+            layer = int(os.path.basename(data_file).split(".")[1])
+            return layer % self.write_workers
+        return zlib.crc32(os.fsencode(data_file)) % self.write_workers
 
     @staticmethod
     def _extract_layer_index(file_path: str) -> Optional[int]:
@@ -144,28 +178,60 @@ class RadixAppendStorage(AbstractStorage):
         if self._layout == "per_hash":
             rel_dir = os.path.dirname(file_path)
             data_dir = os.path.join(self.base_dir, rel_dir) if rel_dir else self.base_dir
-            return os.path.join(data_dir, self.DATA_FILENAME)
+            return os.path.normpath(os.path.join(data_dir, self.DATA_FILENAME))
         # per_layer: 全局每层一个日志文件
-        layer_idx = self._extract_layer_index(file_path)
-        if layer_idx is None:
-            layer_idx = 0
-        return os.path.join(self.base_dir, f"layer.{layer_idx}.kvlog")
+        return self.layer_log_path(self.base_dir, file_path)
+
+    @classmethod
+    def layer_log_path(cls, base_dir: str, file_path: str) -> str:
+        """Resolve an append record without opening or creating the log."""
+        layer_idx = cls._extract_layer_index(file_path) or 0
+        return os.path.join(base_dir, f"layer.{layer_idx}.kvlog")
 
     def _get_state(self, data_file: str, create: bool) -> Optional[_FileState]:
-        if not create and not os.path.exists(data_file):
-            return None
-        with self._states_lock:
-            state = self._states.get(data_file)
-            if state is not None:
-                self._states.move_to_end(data_file)
-                return state
+        # Callers performing I/O must pin the handle via _locked_state.
+        with self._states_cv:
+            while True:
+                if self._closed:
+                    raise RuntimeError("append storage is closed")
+                state = self._states.get(data_file)
+                if state is not None:
+                    self._states.move_to_end(data_file)
+                    return state
+                if not create and not os.path.exists(data_file):
+                    return None
+                if len(self._states) < self._max_open_files:
+                    break
+                idle = next((k for k, v in self._states.items() if not v.users), None)
+                if idle is not None:
+                    self._states.pop(idle).close()
+                    break
+                self._states_cv.wait()
             os.makedirs(os.path.dirname(data_file), exist_ok=True)
             state = _FileState(data_file)
             self._states[data_file] = state
-            if len(self._states) > self._max_open_files:
-                _, old_state = self._states.popitem(last=False)
-                old_state.close()
             return state
+
+    @contextmanager
+    def _locked_state(
+        self, data_file: str, create: bool
+    ) -> Iterator[_FileState | None]:
+        # Pin under the cache lock, but never wait for file I/O under that lock.
+        with self._states_cv:
+            state = self._get_state(data_file, create)
+            if state is not None:
+                state.users += 1
+        if state is None:
+            yield None
+            return
+        try:
+            with state.lock:
+                yield state
+        finally:
+            with self._states_cv:
+                state.users -= 1
+                if not state.users:
+                    self._states_cv.notify_all()
 
     @staticmethod
     def _matches_existing_payload(
@@ -185,6 +251,11 @@ class RadixAppendStorage(AbstractStorage):
             return False
         finally:
             state.handle.seek(position)
+
+    @staticmethod
+    def _write_exact(state: _FileState, data: bytes) -> None:
+        if state.handle.write(data) != len(data):
+            raise OSError("short append write")
 
     def _write_alias_record_locked(
         self,
@@ -206,9 +277,9 @@ class RadixAppendStorage(AbstractStorage):
             len(payload),
             0,
         )
-        state.handle.write(header)
-        state.handle.write(path_bytes)
-        state.handle.write(payload)
+        self._write_exact(state, header)
+        self._write_exact(state, path_bytes)
+        self._write_exact(state, payload)
         state.index[file_path] = _RecordInfo(
             offset=int(target.offset),
             size=int(target.size),
@@ -231,9 +302,9 @@ class RadixAppendStorage(AbstractStorage):
             crc32,
         )
         record_start = state.handle.tell()
-        state.handle.write(header)
-        state.handle.write(path_bytes)
-        state.handle.write(data)
+        self._write_exact(state, header)
+        self._write_exact(state, path_bytes)
+        self._write_exact(state, data)
         data_offset = record_start + self.HEADER_SIZE + len(path_bytes)
         info = _RecordInfo(offset=data_offset, size=len(data), crc32=crc32)
         state.index[file_path] = info
@@ -332,21 +403,11 @@ class RadixAppendStorage(AbstractStorage):
             state.index_loaded = True
 
     def upload(self, file_path: str, data: bytes) -> bool:
+        if self._async_writes:
+            return self.upload_batch([(file_path, data)])[0]
         try:
             path_bytes = file_path.encode("utf-8")
             crc32 = zlib.crc32(data) & 0xFFFFFFFF
-            if self._async_writes:
-                record = _AppendRecord(
-                    file_path=file_path,
-                    path_bytes=path_bytes,
-                    data=data,
-                    crc32=crc32,
-                )
-                with self._queue_cv:
-                    self._queue.append(record)
-                    self._pending_async_records += 1
-                    self._queue_cv.notify()
-                return True
             _ = self._write_record_sync(file_path, path_bytes, data, crc32)
             return True
         except Exception as exc:
@@ -366,27 +427,49 @@ class RadixAppendStorage(AbstractStorage):
         except Exception as exc:
             logger.error("Append upload_with_info failed for %s: %s", file_path, exc)
             return None
+
+    def upload_batch_with_info(
+        self, records: list[tuple[str, bytes]]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        """Wait for this batch's writes, never infer success from an older path."""
+        if not self._async_writes:
+            return None
+        pending: list[tuple[int, _AppendRecord]] = []
+        routed: dict[int, list[tuple[str, _AppendRecord]]] = {}
+        results: list[Optional[tuple[int, int]]] = [None] * len(records)
+        for i, (path, data) in enumerate(records):
+            try:
+                record = _AppendRecord(
+                    path, path.encode("utf-8"), data, zlib.crc32(data) & 0xFFFFFFFF,
+                    completion=Future(),
+                )
+                data_file = self._get_data_file(path)
+                index = self._writer_index(data_file)
+                routed.setdefault(index, []).append((data_file, record))
+                pending.append((i, record))
+            except Exception:
+                logger.exception("Invalid append record for %s", path)
+        with self._queue_cv:
+            if self._stop_writer:
+                return results
+            for index, entries in routed.items():
+                self._queues[index].extend(entries)
+                self._ready[index].notify()
+            self._pending_async_records += len(pending)
+        deadline = time.monotonic() + self.WRITE_TIMEOUT_SECONDS
+        for i, record in pending:
+            try:
+                info = record.completion.result(timeout=max(0, deadline - time.monotonic()))
+                results[i] = (info.offset, info.size)
+            except Exception as exc:
+                logger.error("Append failed for %s: %r", record.file_path, exc)
+        return results
+
     def upload_batch(self, records: list[tuple[str, bytes]]) -> list[bool]:
         if not records:
             return []
         if self._async_writes:
-            results: list[bool] = []
-            with self._queue_cv:
-                for file_path, data in records:
-                    try:
-                        record = _AppendRecord(
-                            file_path=file_path,
-                            path_bytes=file_path.encode("utf-8"),
-                            data=data,
-                            crc32=zlib.crc32(data) & 0xFFFFFFFF,
-                        )
-                        self._queue.append(record)
-                        self._pending_async_records += 1
-                        results.append(True)
-                    except Exception:
-                        results.append(False)
-                self._queue_cv.notify()
-            return results
+            return [info is not None for info in self.upload_batch_with_info(records)]
 
         grouped: dict[str, list[tuple[int, _AppendRecord]]] = {}
         results = [False] * len(records)
@@ -404,11 +487,10 @@ class RadixAppendStorage(AbstractStorage):
             grouped.setdefault(data_file, []).append((idx, rec))
 
         for data_file, recs in grouped.items():
-            state = self._get_state(data_file, create=True)
-            if state is None:
-                continue
             try:
-                with state.lock:
+                with self._locked_state(data_file, create=True) as state:
+                    if state is None:
+                        continue
                     state.handle.seek(0, os.SEEK_END)
                     for idx, rec in recs:
                         self._append_record_locked(state, rec)
@@ -427,10 +509,9 @@ class RadixAppendStorage(AbstractStorage):
         prof = os.getenv("DKV_RADIX_PROFILE", "0") == "1"
         prof_start = time.perf_counter() if prof else 0.0
         data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=True)
-        if state is None:
-            raise RuntimeError("append state unavailable")
-        with state.lock:
+        with self._locked_state(data_file, create=True) as state:
+            if state is None:
+                raise RuntimeError("append state unavailable")
             state.handle.seek(0, os.SEEK_END)
             rec = _AppendRecord(
                 file_path=file_path,
@@ -474,26 +555,23 @@ class RadixAppendStorage(AbstractStorage):
 
     def _get_committed_record_info(self, file_path: str) -> Optional[tuple[int, int]]:
         data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return None
-        self._ensure_index_loaded(state)
-        info = state.index.get(file_path)
-        if info is None:
-            return None
-        return (info.offset, info.size)
+        with self._locked_state(data_file, create=False) as state:
+            if state is None:
+                return None
+            self._ensure_index_loaded(state)
+            info = state.index.get(file_path)
+            return (info.offset, info.size) if info is not None else None
 
     def download_by_offset(
         self, file_path: str, offset: int, size: int
     ) -> Optional[bytes]:
         self._flush_async_writes_for_read()
         data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return None
         if size <= 0:
             return None
-        with state.lock:
+        with self._locked_state(data_file, create=False) as state:
+            if state is None:
+                return None
             try:
                 state.handle.seek(int(offset))
                 data = state.handle.read(int(size))
@@ -520,11 +598,10 @@ class RadixAppendStorage(AbstractStorage):
             grouped.setdefault(data_file, []).append((idx, int(offset), int(size)))
 
         for data_file, items in grouped.items():
-            state = self._get_state(data_file, create=False)
-            if state is None:
-                continue
             items.sort(key=lambda x: x[1])
-            with state.lock:
+            with self._locked_state(data_file, create=False) as state:
+                if state is None:
+                    continue
                 for idx, offset, size in items:
                     try:
                         state.handle.seek(offset)
@@ -536,79 +613,87 @@ class RadixAppendStorage(AbstractStorage):
                     results[idx] = data
         return results
 
-    def _writer_loop(self) -> None:
+    def _write_async_group(
+        self, data_file: str, records: list[_AppendRecord]
+    ) -> list[_RecordInfo]:
+        with self._locked_state(data_file, create=True) as state:
+            if state is None:
+                raise OSError("append state unavailable")
+            start = state.handle.seek(0, os.SEEK_END)
+            written = []
+            try:
+                for rec in records:
+                    self._append_record_locked(state, rec)
+                    # An alias references the original payload, not its header.
+                    written.append(state.index[rec.file_path])
+                # Readers using another descriptor must see the entire record.
+                state.handle.flush()
+                if self._fsync_writes:
+                    os.fsync(state.handle.fileno())
+                return written
+            except Exception:
+                # A truncated record must not hide subsequent successful writes
+                # when the log is scanned on reopen.
+                state.index.clear()
+                state.index_loaded = False
+                state.dedupe.clear()
+                state.handle.truncate(start)
+                raise
+
+    def _writer_loop(self, index: int) -> None:
+        queue = self._queues[index]
+        ready = self._ready[index]
         while True:
-            batch: list[_AppendRecord] = []
-            total_bytes = 0
-            with self._queue_cv:
-                while not self._queue and not self._stop_writer:
-                    self._queue_cv.wait()
-                if self._stop_writer and not self._queue:
-                    break
-                start = time.perf_counter()
-                while self._queue:
-                    rec = self._queue.popleft()
-                    batch.append(rec)
-                    total_bytes += (
-                        self.HEADER_SIZE + len(rec.path_bytes) + len(rec.data)
-                    )
-                    if (
-                        len(batch) >= self._batch_max_records
-                        or total_bytes >= self._batch_max_bytes
-                    ):
-                        break
-                    elapsed_ms = (time.perf_counter() - start) * 1000.0
-                    if elapsed_ms >= self._batch_max_delay_ms:
-                        break
-                    if not self._queue:
-                        remaining = (
-                            self._batch_max_delay_ms / 1000.0
-                            - (time.perf_counter() - start)
-                        )
-                        if remaining <= 0:
-                            break
-                        self._queue_cv.wait(timeout=remaining)
-            if not batch:
-                continue
-            # group by data_file to reduce seek/flush
             grouped: dict[str, list[_AppendRecord]] = {}
-            for rec in batch:
-                data_file = self._get_data_file(rec.file_path)
-                grouped.setdefault(data_file, []).append(rec)
+            total_bytes = count = 0
+            with ready:
+                ready.wait_for(lambda: queue or self._stop_writer)
+                if not queue:
+                    return
+                deadline = time.monotonic() + self._batch_max_delay_ms / 1000.0
+                while queue:
+                    data_file, rec = queue.popleft()
+                    grouped.setdefault(data_file, []).append(rec)
+                    count += 1
+                    total_bytes += self.HEADER_SIZE + len(rec.path_bytes) + len(rec.data)
+                    if count >= self._batch_max_records or total_bytes >= self._batch_max_bytes:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not queue and not self._stop_writer:
+                        ready.wait(timeout=remaining)
+
+            # Run I/O without the queue lock. A failed file does not invalidate
+            # records written to other files in the same caller's batch.
             for data_file, records in grouped.items():
                 try:
-                    state = self._get_state(data_file, create=True)
-                    if state is None:
-                        continue
-                    with state.lock:
-                        state.handle.seek(0, os.SEEK_END)
-                        for rec in records:
-                            self._append_record_locked(state, rec)
-                        if self._flush_writes or self._fsync_writes:
-                            state.handle.flush()
-                        if self._fsync_writes:
-                            os.fsync(state.handle.fileno())
+                    written = self._write_async_group(data_file, records)
+                    if len(written) != len(records):
+                        raise OSError("incomplete append result")
                 except Exception as exc:
-                    logger.error("Append batch write failed for %s: %s", data_file, exc)
+                    for rec in records:
+                        rec.completion.set_exception(exc)
+                else:
+                    for rec, info in zip(records, written):
+                        rec.completion.set_result(info)
             with self._queue_cv:
-                self._pending_async_records = max(
-                    0, self._pending_async_records - len(batch)
-                )
-                self._queue_cv.notify_all()
+                self._pending_async_records -= count
+                if not self._pending_async_records:
+                    self._queue_cv.notify_all()
+            # Do not retain the last batch's payloads while the worker is idle.
+            del records, rec
 
     def download(self, file_path: str) -> Optional[bytes]:
         self._flush_async_writes_for_read()
         data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return None
-        self._ensure_index_loaded(state)
-        info = state.index.get(file_path)
-        if info is None:
-            return None
-        if info.size == 0:
-            return None
-        with state.lock:
+        with self._locked_state(data_file, create=False) as state:
+            if state is None:
+                return None
+            self._ensure_index_loaded(state)
+            info = state.index.get(file_path)
+            if info is None or info.size == 0:
+                return None
             try:
                 state.handle.seek(info.offset)
                 data = state.handle.read(info.size)
@@ -633,11 +718,10 @@ class RadixAppendStorage(AbstractStorage):
             grouped.setdefault(data_file, []).append((idx, file_path))
 
         for data_file, items in grouped.items():
-            state = self._get_state(data_file, create=False)
-            if state is None:
-                continue
-            self._ensure_index_loaded(state)
-            with state.lock:
+            with self._locked_state(data_file, create=False) as state:
+                if state is None:
+                    continue
+                self._ensure_index_loaded(state)
                 for idx, file_path in items:
                     info = state.index.get(file_path)
                     if info is None or info.size <= 0:
@@ -656,35 +740,28 @@ class RadixAppendStorage(AbstractStorage):
         return results
 
     def exists(self, file_path: str) -> bool:
-        self._flush_async_writes_for_read()
-        data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return False
-        self._ensure_index_loaded(state)
-        info = state.index.get(file_path)
-        return info is not None and info.size != 0
+        info = self.get_record_info(file_path)
+        return info is not None and info[1] != 0
 
     def flush(self) -> None:
         if self._async_writes:
-            deadline = time.time() + 30.0
+            # A group is counted as done only after flush (and optional fsync).
             with self._queue_cv:
-                self._queue_cv.notify_all()
-                while self._pending_async_records > 0:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        break
-                    self._queue_cv.wait(timeout=min(0.05, remaining))
-        with self._states_lock:
-            states = list(self._states.values())
-        for state in states:
-            with state.lock:
-                try:
+                drained = self._queue_cv.wait_for(
+                    lambda: self._pending_async_records == 0,
+                    timeout=self.WRITE_TIMEOUT_SECONDS,
+                )
+                if not drained:
+                    raise TimeoutError("pending append writes did not drain")
+            return
+        with self._states_cv:
+            paths = list(self._states)
+        for path in paths:
+            with self._locked_state(path, create=False) as state:
+                if state is not None:
                     state.handle.flush()
                     if self._fsync_writes:
                         os.fsync(state.handle.fileno())
-                except Exception:
-                    pass
 
     def pack_kv_data(
         self,
@@ -701,25 +778,24 @@ class RadixAppendStorage(AbstractStorage):
         return unpack_kv_local_v0(data)
 
     def close(self) -> None:
-        if self._async_writes and self._writer_thread is not None:
-            with self._queue_cv:
-                self._stop_writer = True
-                self._queue_cv.notify_all()
-            try:
-                self._writer_thread.join(timeout=5.0)
-            except Exception:
-                pass
-        with self._states_lock:
-            states = list(self._states.values())
+        # Reject new batches, drain accepted work, then close idle handles.
+        with self._queue_cv:
+            self._stop_writer = True
+            for ready in self._ready:
+                ready.notify()
+        for worker in self._writer_threads:
+            worker.join()
+        with self._states_cv:
+            self._closed = True
+            self._states_cv.notify_all()
+            self._states_cv.wait_for(lambda: not any(s.users for s in self._states.values()))
+            for state in self._states.values():
+                state.close()
             self._states.clear()
-        for state in states:
-            state.close()
 
     def delete(self, file_path: str) -> bool:
+        self._flush_async_writes_for_read()
         data_file = self._get_data_file(file_path)
-        state = self._get_state(data_file, create=False)
-        if state is None:
-            return False
         try:
             path_bytes = file_path.encode("utf-8")
             header = self.HEADER_STRUCT.pack(
@@ -729,12 +805,14 @@ class RadixAppendStorage(AbstractStorage):
                 0,
                 0,
             )
-            with state.lock:
+            with self._locked_state(data_file, create=False) as state:
+                if state is None:
+                    return False
                 state.handle.seek(0, os.SEEK_END)
                 record_start = state.handle.tell()
-                state.handle.write(header)
-                state.handle.write(path_bytes)
-                if self._flush_writes or self._fsync_writes:
+                self._write_exact(state, header)
+                self._write_exact(state, path_bytes)
+                if self._async_writes or self._flush_writes or self._fsync_writes:
                     state.handle.flush()
                 if self._fsync_writes:
                     os.fsync(state.handle.fileno())

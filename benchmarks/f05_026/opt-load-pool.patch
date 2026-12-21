@@ -1,0 +1,57 @@
+--- a/opt/distributed_kv_manager/engine/v1/v1_engine.py
++++ b/opt/distributed_kv_manager/engine/v1/v1_engine.py
+@@ -678,6 +678,7 @@
+         )
+         self._save_staging_pool: deque[_SaveStagingSlot] = deque()
+         self._save_staging_enabled = False
++        self._load_staging_pool: deque[_SaveStagingSlot] = deque()
+         self._save_staging_bytes = 0
+         self._save_coalesce_ms = max(
+             0, self._get_int_config("v1_save_coalesce_ms", 2)
+@@ -901,6 +902,24 @@
+             logger.warning("Could not preallocate pinned KV save buffers: %s", exc)
+         self._save_staging_enabled = bool(self._save_staging_pool)
+         self._save_staging_bytes = staging_bytes if self._save_staging_enabled else 0
++
++        # F05 loads 63,488 BF16 tokens (124 MiB) per layer. Do not enlarge
++        # the single save shard or alter how the write path schedules work.
++        if self._pinned_layer_load and self._save_staging_enabled:
++            load_bytes = min(cache.nbytes, 128 << 20)
++            self._load_staging_pool.extend(
++                _SaveStagingSlot(
++                    host=torch.empty(load_bytes, dtype=torch.uint8, pin_memory=True),
++                    device=torch.empty(
++                        load_bytes, dtype=torch.uint8, device=cache.device
++                    ),
++                    host_slots=torch.empty(max_slots, dtype=torch.long, pin_memory=True),
++                    slots=torch.empty(max_slots, dtype=torch.long, device=cache.device),
++                    stream=torch.cuda.Stream(device=cache.device),
++                    copied=torch.cuda.Event(),
++                )
++                for _ in range(max(1, self._async_load_workers))
++            )
+
+     def _get_bound_requests(self, caller: str) -> list[Any]:
+         metadata = self._get_connector_metadata()
+@@ -4241,10 +4260,9 @@
+             or _is_mla_attention_metadata(attn_metadata)
+         ):
+             return False
+-        # Share the existing bounded pool. When all buffers are in use, fall
+-        # back to the original loader instead of allocating or blocking saves.
++        # One fixed slot per load worker, isolated from saves.
+         try:
+-            staging = self._save_staging_pool.popleft()
++            staging = self._load_staging_pool.popleft()
+         except IndexError:
+             return False
+         reusable = True
+@@ -4277,7 +4295,7 @@
+             return True
+         finally:
+             if reusable:
+-                self._save_staging_pool.append(staging)
++                self._load_staging_pool.append(staging)
+
+     def _load_and_inject(
+         self,

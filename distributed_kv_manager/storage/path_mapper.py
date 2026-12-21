@@ -50,6 +50,9 @@ class MappedStorage(AbstractStorage):
         self._base = base
         self._mapper = mapper
 
+    def close(self) -> None:
+        self._base.close()
+
     def upload(self, file_path: str, data: bytes) -> bool:  # type: ignore[override]
         mapped = self._mapper.map(file_path)
         return self._base.upload(mapped, data)

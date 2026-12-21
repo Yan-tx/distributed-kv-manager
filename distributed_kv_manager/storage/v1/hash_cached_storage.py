@@ -451,6 +451,9 @@ class V1HashCachedStorage(AbstractStorage):
     def cache_stats(self) -> dict[str, int | str]:
         return self._cache.stats()
 
+    def close(self) -> None:
+        self._backend.close()
+
     def flush(self) -> None:
         flush_fn = getattr(self._backend, "flush", None)
         if not callable(flush_fn):

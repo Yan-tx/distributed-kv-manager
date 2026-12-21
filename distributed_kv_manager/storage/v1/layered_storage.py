@@ -377,14 +377,14 @@ class V1LayeredStorage(AbstractStorage):
 
         local_ok = True
         local_mode = "none"
-        if use_local and self._async_local_write:
+        if remote_ok and use_local and self._async_local_write:
             local_start = time.perf_counter()
             local_mode = self._submit_async_local_stage(file_path, data)
             if local_mode == "disabled":
                 local_mode = "sync"
                 local_ok = self._local.upload(file_path, data)
             local_elapsed_ms = (time.perf_counter() - local_start) * 1000.0
-        elif use_local:
+        elif remote_ok and use_local:
             local_start = time.perf_counter()
             local_ok = self._local.upload(file_path, data)
             local_elapsed_ms = (time.perf_counter() - local_start) * 1000.0
@@ -421,6 +421,18 @@ class V1LayeredStorage(AbstractStorage):
         then mirrored to the local tier, using local batch support or the
         existing stage executor to avoid a single slow local loop.
         """
+        return self._upload_batch(items, with_info=False)
+
+    def upload_batch_with_info(
+        self, items: list[tuple[str, bytes]]
+    ) -> Optional[list[Optional[tuple[int, int]]]]:
+        if not self.asynchronous_append or not callable(
+            getattr(self._remote, "upload_batch_with_info", None)
+        ):
+            return None
+        return self._upload_batch(items, with_info=True)
+
+    def _upload_batch(self, items: list[tuple[str, bytes]], *, with_info: bool):
         trace_start = time.perf_counter()
         if not items:
             return []
@@ -433,7 +445,13 @@ class V1LayeredStorage(AbstractStorage):
             len(items),
             sum(len(data) for _path, data in items),
         )
-        remote_results = self._upload_items_to_backend(self._remote, items)
+        if with_info:
+            infos = self._remote.upload_batch_with_info(items)
+            if infos is None or len(infos) != len(items):
+                return [None] * len(items)
+            remote_results = [info is not None for info in infos]
+        else:
+            remote_results = self._upload_items_to_backend(self._remote, items)
         remote_ms = (time.perf_counter() - remote_start) * 1000.0
         if len(remote_results) != len(items):
             remote_results = [False] * len(items)
@@ -457,7 +475,7 @@ class V1LayeredStorage(AbstractStorage):
         local_items_with_idx = [
             (idx, item)
             for idx, item in enumerate(items)
-            if use_local_mask[idx]
+            if remote_results[idx] and use_local_mask[idx]
         ]
         if local_items_with_idx:
             local_start = time.perf_counter()
@@ -505,6 +523,8 @@ class V1LayeredStorage(AbstractStorage):
             local_ms=f"{local_ms:.3f}",
             elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
         )
+        if with_info:
+            return [info if ok else None for info, ok in zip(infos, results)]
         return results
 
     def upload_with_info(
@@ -531,7 +551,7 @@ class V1LayeredStorage(AbstractStorage):
         local_ok = True
         local_ms = 0.0
         local_mode = "none"
-        if use_local:
+        if remote_ok and use_local:
             local_start = time.perf_counter()
             if self._async_local_write:
                 local_mode = self._submit_async_local_stage(file_path, data)
@@ -897,6 +917,17 @@ class V1LayeredStorage(AbstractStorage):
         if use_local and self._local.exists(file_path):
             return True
         return self._remote.exists(file_path)
+
+    def close(self) -> None:
+        if self._async_stage_executor is not None:
+            self._async_stage_executor.shutdown(wait=True)
+        try:
+            # External backends can implement the older interface without close.
+            close = getattr(self._remote, "close", None)
+            if callable(close):
+                close()
+        finally:
+            self._local.close()
 
     def flush(self) -> None:
         for backend in (self._local, self._remote):

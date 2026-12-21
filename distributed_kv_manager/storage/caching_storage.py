@@ -187,6 +187,11 @@ class CachingStorage(AbstractStorage):
         
         logger.info(f"Initialized CachingStorage with cache_dir: {cache_dir}")
     
+    def close(self) -> None:
+        if self._aggregator is not None:
+            self._aggregator.stop()
+        self.storage_backend.close()
+
     def upload(self, file_path: str, data: bytes) -> bool:
         """上传数据，同时更新缓存"""
         # 先上传到后端存储

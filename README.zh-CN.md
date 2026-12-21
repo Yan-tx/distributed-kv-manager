@@ -1,3 +1,5 @@
+> 当前版本和运行配置见 [vLLM 0.26 融合版说明](README-026.md)。
+
 # 分布式 KV 管理器
 
 Distributed KV Manager 用于大模型推理场景下的外部 KV 缓存存储与回填。当前项目同时支持 v0 老路径和 vLLM v1 external cache 路径，具备可插拔存储后端、ETCD 元数据、后台清理、分层本地/远端存储，以及面向 radix 的 v1 存储能力。
