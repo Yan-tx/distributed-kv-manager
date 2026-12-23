@@ -169,6 +169,8 @@ class EtcdConnectionPool:
         self.endpoints = endpoints
         self.clients: Dict[str, Optional[Etcd3Client]] = {}
         self.lock = threading.RLock()
+        self.reuse_single_endpoint = False
+        self._needs_probe = False
         self._init_connections()
 
     def _init_connections(self) -> None:
@@ -202,7 +204,31 @@ class EtcdConnectionPool:
             else:
                 raise RuntimeError("No available etcd endpoints!")
 
-    def get_connection(self, preferred_endpoint: Optional[str] = None) -> Etcd3Client:
+    def _can_reuse(self, endpoint, client):
+        return (self.reuse_single_endpoint and len(self.endpoints) == 1
+                and self.endpoints[0] == endpoint and client is not None
+                and not self._needs_probe and len(self.clients) == 1
+                and not (MockEtcd3Client is not None and isinstance(client, MockEtcd3Client)))
+
+    def report_failure(self, client) -> None:
+        # The failed write may already be committed. Never replay it here.
+        if self.reuse_single_endpoint:
+            with self.lock:
+                if len(self.endpoints) == 1 and self.clients.get(self.endpoints[0]) is client:
+                    self._needs_probe = True
+
+    def _usable(self, endpoint, client, transaction) -> bool:
+        if not client:
+            return False
+        if transaction and self._can_reuse(endpoint, client):
+            return True
+        if not self._check_connection(client):
+            return False
+        if self.reuse_single_endpoint and len(self.endpoints) == 1 and endpoint == self.endpoints[0]:
+            self._needs_probe = False
+        return True
+
+    def get_connection(self, preferred_endpoint: Optional[str] = None, *, transaction: bool = False) -> Etcd3Client:
         """返回一个可用的 etcd 连接。"""
         with self.lock:
             # 1) 优先使用指定端点
@@ -213,13 +239,13 @@ class EtcdConnectionPool:
 
             # 2) 选择任意一个可用端点
             for endpoint, client in self.clients.items():
-                if client and self._check_connection(client):
+                if self._usable(endpoint, client, transaction):
                     return client
 
             # 3) 尝试重连所有端点
             self._reconnect_all()
             for endpoint, client in self.clients.items():
-                if client and self._check_connection(client):
+                if self._usable(endpoint, client, transaction):
                     return client
 
             raise RuntimeError("No available etcd connections!")
@@ -349,22 +375,36 @@ class KVMetadataManager:
             return None
         return KVMetadata.unpack(value)
 
+    def _transaction_client(self):
+        if getattr(self.connection_pool, "reuse_single_endpoint", False) is True:
+            return self.connection_pool.get_connection(transaction=True)
+        return self.connection_pool.get_connection()
+
+    def _transaction(self, client, operations):
+        try:
+            ok, rows = client.transaction(compare=[], success=operations, failure=[])
+            if not ok:
+                raise RuntimeError("etcd rejected metadata transaction")
+            return rows
+        except Exception:
+            if getattr(self.connection_pool, "reuse_single_endpoint", False) is True:
+                self.connection_pool.report_failure(client)
+            raise
+
     def _read_transaction(self, full_keys: list[str]) -> Optional[list[Optional[bytes]]]:
         """Use bounded exact-key reads on one endpoint, preserving order and misses."""
         if not self.batch_reads or len(self.endpoints) > 1 or len(full_keys) < 2:
             return None
         values = []
         try:
-            client = self.connection_pool.get_connection()
+            client = self._transaction_client()
             for start in range(0, len(full_keys), 32):
                 keys = full_keys[start:start + 32]
                 if not self.endpoints:
                     values.extend(client.get_many(keys))
                     continue
-                ok, rows = client.transaction(
-                    compare=[], success=[client.transactions.get(k) for k in keys], failure=[]
-                )
-                if not ok or len(rows) != len(keys):
+                rows = self._transaction(client, [client.transactions.get(k) for k in keys])
+                if len(rows) != len(keys):
                     return None
                 for key, row in zip(keys, rows):
                     if not row:
@@ -474,14 +514,12 @@ class KVMetadataManager:
             raise ValueError("transaction requires a single metadata endpoint")
         if not items:
             return
-        client = self.connection_pool.get_connection()
+        client = self._transaction_client()
         ops = [
             client.transactions.put(f"{self.prefix}/{key.lstrip('/')}", value)
             for key, value in items
         ]
-        ok, _ = client.transaction(compare=[], success=ops, failure=[])
-        if not ok:
-            raise RuntimeError("etcd rejected metadata transaction")
+        self._transaction(client, ops)
 
     def put_raw(self, key: str, value: bytes, replicate: bool = True) -> None:
         """写入原始 bytes。用于 manifest 等非固定结构 metadata。"""

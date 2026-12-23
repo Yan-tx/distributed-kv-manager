@@ -615,6 +615,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     method = "transaction" if endpoints else "put_many"
                     self._batch_publish = callable(getattr(client, method, None))
                     meta_manager.batch_reads = self._batch_publish
+                    if (self._batch_publish and len(endpoints) == 1
+                            and self._get_kv_transfer_value("v1_reuse_etcd_client", False) is True):
+                        meta_manager.connection_pool.reuse_single_endpoint = True
                 self._v1_meta = V1MetadataClient(
                     meta_manager, default_expire=self._v1_kv_expire_time
                 )
