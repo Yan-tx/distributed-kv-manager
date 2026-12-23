@@ -304,6 +304,7 @@ class StorageFactory:
                         batch_max_records=batch_records,
                         batch_max_delay_ms=batch_delay_ms,
                         enable_dedupe=dedupe_writes,
+                        fast_crc32=_get("radix_fast_crc32", False) is True,
                     )
                     remote_backend.is_append_storage = True
                 elif not isinstance(remote_backend, _NoopRemoteStorage):

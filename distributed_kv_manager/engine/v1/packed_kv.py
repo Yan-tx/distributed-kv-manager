@@ -91,3 +91,42 @@ def inject_chunks(layer, chunks, mapping, max_bytes):
                 count += 1
                 base, used = end, 0
     return count
+
+
+
+def gather_into(layer, mapping, staging):
+    """Write directly to a private, preallocated [2, tokens, heads*dim] slot.
+
+    The caller owns this slot through the completion of its output transfer.
+    Index the NHD view in logical order, so no intermediate layer allocation
+    or contiguous reordering of K and V is needed.
+    """
+    pages, size, heads, dim = geometry(layer)
+    n = mapping.numel()
+    nbytes = 2 * n * heads * dim * layer.element_size()
+    if (
+        not 0 < n <= min(staging.host_slots.numel(), staging.slots.numel())
+        or mapping.device.type != "cpu"
+        or mapping.ndim != 1
+        or mapping.dtype not in (torch.int32, torch.int64)
+        or staging.slots.device != layer.device
+        or staging.device.device != layer.device
+        or nbytes > min(staging.device.nbytes, staging.host.nbytes)
+        or not hasattr(torch.ops.aten.index, "Tensor_out")
+    ):
+        return None
+    low, high = torch.aminmax(mapping)
+    if int(low) < 0 or int(high) >= pages * size:
+        raise IndexError("KV slot outside page pool")
+    cpu = staging.host_slots[:n]
+    indices = staging.slots[:n]
+    cpu.copy_(mapping)
+    indices.copy_(cpu, non_blocking=True)
+    p = torch.div(indices, size, rounding_mode="floor")
+    s = indices.remainder(size)
+    out = staging.device[:nbytes].view(layer.dtype).view(2, n, heads, dim)
+    target = out.permute(1, 2, 0, 3)
+    torch.ops.aten.index.Tensor_out(
+        layer.unflatten(-1, (2, dim)), [p, None, s], out=target
+    )
+    return out.view(2, n, heads * dim)

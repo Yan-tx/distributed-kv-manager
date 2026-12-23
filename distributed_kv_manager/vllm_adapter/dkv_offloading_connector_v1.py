@@ -167,9 +167,13 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
         return self._core.start_load_kv(forward_context, **kwargs)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
+        if self._idle_layer_io:
+            return
         return self._core.wait_for_layer_load(layer_name)
 
     def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: Any, **kwargs) -> None:
+        if self._idle_layer_io and self._core._can_skip_layer_save(layer_name):
+            return
         return self._core.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def wait_for_save(self) -> None:
@@ -202,9 +206,14 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
             return take_events()
         return []
 
+    # Re-evaluate at each bind. The finalizer, wait_for_save and
+    # get_finished must still run on a step with no new per-layer work.
+    _idle_layer_io = False
+
     # --- Metadata binding bridge ---
     # vLLM 会在适配器上绑定/清理 metadata；这里转发到核心，使 worker 侧核心可读取
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        self._idle_layer_io = self._core._can_skip_layer_io(connector_metadata)
         if os.getenv("DKV_KV_LAYOUT") == "flash026":
             super().bind_connector_metadata(connector_metadata)
             self._core.bind_connector_metadata(connector_metadata)
@@ -219,6 +228,7 @@ class DKVOffloadingConnector(KVConnectorBase_V1):  # type: ignore[misc]
             self._logger.exception("Failed to bind connector metadata to DKV core")
 
     def clear_connector_metadata(self) -> None:
+        self._idle_layer_io = False
         if os.getenv("DKV_KV_LAYOUT") == "flash026":
             super().clear_connector_metadata()
             self._core.clear_connector_metadata()

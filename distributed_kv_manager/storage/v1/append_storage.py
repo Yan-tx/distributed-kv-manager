@@ -24,12 +24,37 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+from distributed_kv_manager.storage.v1.layer_read import LayerRead
 from distributed_kv_manager.storage.v0.layout import (
     pack_kv_local_v0,
     unpack_kv_local_v0,
 )
 
 logger = logging.getLogger("AppendLogStorage")
+
+
+def _select_payload_crc32(enabled: bool):
+    """Use the same IEEE CRC-32 as zlib. Fall back when libdeflate is absent."""
+    if enabled:
+        try:
+            import ctypes
+
+            update = ctypes.CDLL("libdeflate.so.0").libdeflate_crc32
+            update.argtypes = (ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t)
+            update.restype = ctypes.c_uint32
+
+            def checksum(data: bytes) -> int:
+                # The caller holds an immutable bytes object until the call returns.
+                if type(data) is bytes:
+                    return update(0, data, len(data))
+                return zlib.crc32(data)
+
+            sample = b"DKV\x00" + bytes(range(256)) * 256
+            if checksum(sample) == zlib.crc32(sample):
+                return checksum
+        except (OSError, AttributeError):
+            pass
+    return zlib.crc32
 
 
 @dataclass
@@ -92,8 +117,10 @@ class RadixAppendStorage(AbstractStorage):
         layout: str = "per_layer",
         enable_dedupe: bool = False,
         write_workers: int = 1,
+        fast_crc32: bool = False,
     ) -> None:
         self.base_dir = base_dir
+        self._payload_crc32 = _select_payload_crc32(fast_crc32 is True)
         self.is_append_storage = True
         if isinstance(write_workers, bool) or not isinstance(write_workers, int) or write_workers < 1:
             raise ValueError("radix_append_write_workers must be a positive integer")
@@ -407,7 +434,7 @@ class RadixAppendStorage(AbstractStorage):
             return self.upload_batch([(file_path, data)])[0]
         try:
             path_bytes = file_path.encode("utf-8")
-            crc32 = zlib.crc32(data) & 0xFFFFFFFF
+            crc32 = self._payload_crc32(data) & 0xFFFFFFFF
             _ = self._write_record_sync(file_path, path_bytes, data, crc32)
             return True
         except Exception as exc:
@@ -419,7 +446,7 @@ class RadixAppendStorage(AbstractStorage):
     ) -> Optional[tuple[int, int]]:
         try:
             path_bytes = file_path.encode("utf-8")
-            crc32 = zlib.crc32(data) & 0xFFFFFFFF
+            crc32 = self._payload_crc32(data) & 0xFFFFFFFF
             if self._async_writes:
                 return None
             offset = self._write_record_sync(file_path, path_bytes, data, crc32)
@@ -440,7 +467,7 @@ class RadixAppendStorage(AbstractStorage):
         for i, (path, data) in enumerate(records):
             try:
                 record = _AppendRecord(
-                    path, path.encode("utf-8"), data, zlib.crc32(data) & 0xFFFFFFFF,
+                    path, path.encode("utf-8"), data, self._payload_crc32(data) & 0xFFFFFFFF,
                     completion=Future(),
                 )
                 data_file = self._get_data_file(path)
@@ -479,7 +506,7 @@ class RadixAppendStorage(AbstractStorage):
                     file_path=file_path,
                     path_bytes=file_path.encode("utf-8"),
                     data=data,
-                    crc32=zlib.crc32(data) & 0xFFFFFFFF,
+                    crc32=self._payload_crc32(data) & 0xFFFFFFFF,
                 )
             except Exception:
                 continue
@@ -706,6 +733,35 @@ class RadixAppendStorage(AbstractStorage):
                 logger.warning("CRC mismatch for %s", file_path)
                 return None
         return data
+
+    def read_layer_into(self, targets: list[LayerRead]) -> Optional[int]:
+        """Read raw records into unpublished staging memory. None means retry normally."""
+        if not targets or self._layout != "per_layer" or not hasattr(os, "preadv"):
+            return None
+        file = self._get_data_file(targets[0].path)
+        if any(self._get_data_file(t.path) != file for t in targets[1:]):
+            return None
+        self._flush_async_writes_for_read()
+        with self._locked_state(file, create=False) as state:
+            if state is None:
+                return None
+            self._ensure_index_loaded(state)
+            # preadv uses the descriptor, not the buffered file cursor.
+            state.handle.flush()
+            fd = state.handle.fileno()
+            for t in targets:
+                info = state.index.get(t.path)
+                if info is None or info.size != t.size:
+                    return None
+                header = bytearray(len(t.header))
+                n = os.preadv(fd, [header, t.key, t.value], info.offset)
+                if n != info.size or header != t.header:
+                    return None
+                if self._validate_crc:
+                    crc = zlib.crc32(t.key, zlib.crc32(header))
+                    if zlib.crc32(t.value, crc) & 0xFFFFFFFF != info.crc32:
+                        return None
+        return len(targets)
 
     def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
         if not file_paths:

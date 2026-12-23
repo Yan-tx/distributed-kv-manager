@@ -27,7 +27,7 @@ def engine(tmp_path, monkeypatch):
 
     @contextmanager
     def open_engine(chunk=256, stride=8, **overrides):
-        config = json.loads((ROOT / "config.json").read_text())
+        config = json.loads((ROOT / "tests" / "fixture-config.json").read_text())
         kv = config["kv_transfer_config"]
         for key in ("storage_dir", "local_dir", "remote_dir", "dkv_storage_path",
                     "ssd_cache_dir", "crail_dir"):

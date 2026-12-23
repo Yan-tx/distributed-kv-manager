@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+from distributed_kv_manager.storage.v1.layer_read import LayerRead
 from distributed_kv_manager.storage.memory_storage import MemoryStorage
 from distributed_kv_manager.storage.v1.frontier_manifest import FrontierObjectManifest
 from distributed_kv_manager.storage.v1.hash_cached_storage import V1HashCachedStorage
@@ -41,6 +42,10 @@ class V1Storage:
 
     def download(self, file_path: str) -> Optional[bytes]:
         return self._backend.download(file_path)
+
+    def read_layer_into(self, targets: list[LayerRead]) -> Optional[int]:
+        read = getattr(self._backend, "read_layer_into", None)
+        return read(targets) if callable(read) else None
 
     def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
         fn = getattr(self._backend, "download_batch", None)
@@ -210,6 +215,7 @@ def create_v1_storage(config) -> V1Storage:
             capacity_bytes,
             admission_policy=admission_policy,
             max_group_fraction=max_group_fraction,
+            admit_repeat_reads=getattr(kvt, "v1_admit_repeat_reads", False) is True,
         )
 
     return V1Storage(backend)

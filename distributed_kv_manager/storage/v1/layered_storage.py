@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+from distributed_kv_manager.storage.v1.layer_read import LayerRead
 
 logger = logging.getLogger("V1LayeredStorage")
 _TRACE_REQS: ContextVar[str] = ContextVar("dkv_v1_layered_trace_reqs", default="")
@@ -678,6 +679,14 @@ class V1LayeredStorage(AbstractStorage):
                 elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
             )
         return data
+
+    def read_layer_into(self, targets: list[LayerRead]) -> Optional[int]:
+        # Keep the ordinary path for tier placement, prefetch and delay experiments.
+        if (self._stage_remote_to_local or self._remote_read_delay_ms
+                or any(self._should_use_local(t.path) for t in targets)):
+            return None
+        read = getattr(self._remote, "read_layer_into", None)
+        return read(targets) if callable(read) else None
 
     def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:
         trace_start = time.perf_counter()

@@ -16,7 +16,13 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 import safetensors.torch
-from . import packed_kv
+from . import packed_kv, live_prefix
+from .write_pipeline import WritePipeline
+
+try:
+    from ._raw_join import join_raw as _parallel_join
+except ImportError:
+    _parallel_join = None
 import torch
 
 from .base import (
@@ -27,6 +33,7 @@ from .base import (
 from distributed_kv_manager.config_loader import load_config_from_json
 from distributed_kv_manager.metadata.etcd import KVMetadataManager, KVMetadata
 from distributed_kv_manager.metadata.v1.metadata import V1MetadataClient
+from distributed_kv_manager.storage.v1.layer_read import LayerRead
 from distributed_kv_manager.storage.v1.storage import V1Storage, create_v1_storage
 
 try:
@@ -70,6 +77,7 @@ class _ReqMeta:
     # [start, end) in token_ids and slot_mapping; never slice it twice.
     radix_chunk_ranges: Optional[list[tuple[int, int, str]]] = None
     store_slots_local: bool = False
+    live_source: Optional[live_prefix.Source] = None
 
     @staticmethod
     def make_meta(
@@ -200,6 +208,19 @@ class _SaveStagingSlot:
     slots: torch.Tensor
     stream: torch.cuda.Stream
     copied: torch.cuda.Event
+
+
+@dataclass
+class _DirectLayer:
+    """One attempt. The staging slot stays private until every range checks out."""
+
+    paths: list[str]
+    followers: tuple[_ReqMeta, ...] = ()
+    from_file: int = 0
+    read_ms: float = 0.0
+
+    def __len__(self) -> int:
+        return len(self.paths)
 
 
 # ---------------- Engine (connector) implementation ----------------
@@ -429,6 +450,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     radix_append_storage,
                 )
             )
+            # A fixed chunk is the fine matching unit. At most one extra
+            # checkpoint is allowed in the unfinished group at the end.
+            self._radix_tail_checkpoint = (
+                self._get_kv_transfer_value("radix_tail_checkpoint", False) is True
+                and self._radix_enable and self._radix_chunked_storage
+                and self._radix_store_intermediate and self._radix_store_every_n > 1
+                and self._radix_chunk_strategy == "fixed"
+                and self._radix_chunk_tokens > 0 and self._block_size > 0
+                and self._radix_chunk_tokens % self._block_size == 0
+            )
             compact = self._get_kv_transfer_value("radix_compact_store_meta", False)
             self._radix_compact_store_meta = (
                 self._radix_enable and self._radix_chunked_storage
@@ -654,6 +685,27 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._pinned_layer_load = bool(
             self._get_kv_transfer_value("v1_pinned_layer_load", False)
         )
+        self._direct_layer_read = (
+            self._pinned_layer_load
+            and self._get_kv_transfer_value("v1_direct_layer_read", False) is True
+        )
+        self._share_prefix_load = (
+            self._direct_layer_read
+            and self._get_kv_transfer_value("v1_share_prefix_load", False) is True
+        )
+        self._reuse_live_prefix = (
+            self._share_prefix_load
+            and self._get_kv_transfer_value("v1_reuse_live_prefix", False) is True
+            and packed_kv.enabled() and live_prefix.supported(vllm_config)
+        )
+        self._last_scheduled_loads = {}
+        self._last_worker_loads = {}
+        self._skip_idle_layers = (
+            self._get_kv_transfer_value("v1_skip_idle_layers", False) is True
+        )
+        # This condition owns *only* the free list. Never hold it over CUDA
+        # events, serialization, a file read or publication.
+        self._slot_available = threading.Condition()
         self._async_stage_workers = self._get_int_config(
             "v1_async_stage_workers", max(1, self._async_load_workers)
         )
@@ -679,7 +731,18 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         self._save_staging_pool: deque[_SaveStagingSlot] = deque()
         self._save_staging_enabled = False
         self._load_staging_pool: deque[_SaveStagingSlot] = deque()
+        # The 32K replay shares the original six 64 MiB save slots. The 65K
+        # replay keeps the four independent 128 MiB load slots of Figure 5.
+        self._share_layer_buffers = (
+            self._get_kv_transfer_value("v1_share_layer_buffers", False) is True
+        )
         self._save_staging_bytes = 0
+        self._packed_save_into = (
+            self._get_kv_transfer_value("v1_packed_save_into", False) is True
+        )
+        self._balance_save_layers = (
+            self._get_kv_transfer_value("v1_balance_save_layers", False) is True
+        )
         self._save_coalesce_ms = max(
             0, self._get_int_config("v1_save_coalesce_ms", 2)
         )
@@ -696,6 +759,27 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             and self._offset_manifest_enabled
             and not self._offset_meta_legacy_write
             and getattr(self._v1_storage, "asynchronous_append", False)
+        )
+        self._retire_published_stores = (
+            self._get_kv_transfer_value("v1_retire_published_stores", False) is True
+            and self._batch_publish and not self._async_store_publish
+            and self._radix_compact_store_meta
+        )
+        self._parallel_pack = (
+            self._get_kv_transfer_value("v1_parallel_pack", False) is True
+            and _parallel_join is not None
+        )
+        self._pipeline_writes = (
+            self._get_kv_transfer_value("v1_pipeline_writes", False) is True
+            and not self._async_store_publish
+            and self._radix_request_batch_io
+            and self._defer_save_commit
+            and self._async_save_workers > 0
+            and getattr(self._v1_storage, "asynchronous_append", False)
+        )
+        self._write_pipeline = (
+            WritePipeline(self._save_flush_shards, self._commit_layer_write_tasks, 256 << 20)
+            if self._pipeline_writes else None
         )
         self._pending_write_shards = [
             {} for _ in range(self._save_flush_shards)
@@ -905,7 +989,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         # F05 loads 63,488 BF16 tokens (124 MiB) per layer. Do not enlarge
         # the single save shard or alter how the write path schedules work.
-        if self._pinned_layer_load and self._save_staging_enabled:
+        if (self._pinned_layer_load and self._save_staging_enabled
+                and not getattr(self, "_share_layer_buffers", False)):
             load_bytes = min(cache.nbytes, 128 << 20)
             self._load_staging_pool.extend(
                 _SaveStagingSlot(
@@ -920,6 +1005,53 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 )
                 for _ in range(max(1, self._async_load_workers))
             )
+
+    def _can_skip_layer_io(self, metadata: Any) -> bool:
+        """Only the model thread submits layer work during the forward."""
+        return (
+            self._skip_idle_layers
+            and isinstance(metadata, _V1Metadata)
+            and not metadata.requests
+            and not self._layer_load_futures
+            and not self._probe_trace
+            and not self._wait_trace
+        )
+
+    def _can_skip_layer_save(self, layer_name: str) -> bool:
+        """An empty step can still contain a retry or newly pending writes."""
+        with self._pending_store_lock:
+            return not self._pending_store_reqs or (
+                self._radix_request_batch_io
+                and self._defer_save_commit
+                and self._planned_store_revisions.get(layer_name)
+                == self._pending_store_revision
+            )
+
+    def _take_shared_slot(self, *, load: bool) -> Optional[_SaveStagingSlot]:
+        # A writer can be finishing a previous layer as the next read starts.
+        # Wait at most 100 ms for one of the existing slots, then use the
+        # ordinary fallback. Saves never wait for a load.
+        if getattr(self, "_direct_layer_read", False):
+            with self._slot_available:
+                if load and not self._save_staging_pool:
+                    self._slot_available.wait_for(
+                        lambda: bool(self._save_staging_pool), timeout=0.1
+                    )
+                if self._save_staging_pool:
+                    return self._save_staging_pool.popleft()
+                return None
+        try:
+            return self._save_staging_pool.popleft()
+        except IndexError:
+            return None
+
+    def _return_shared_slot(self, slot: _SaveStagingSlot) -> None:
+        if getattr(self, "_direct_layer_read", False):
+            with self._slot_available:
+                self._save_staging_pool.append(slot)
+                self._slot_available.notify()
+        else:
+            self._save_staging_pool.append(slot)
 
     def _get_bound_requests(self, caller: str) -> list[Any]:
         metadata = self._get_connector_metadata()
@@ -944,6 +1076,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         async_layer_count = 0
         stage_submit_count = 0
         metadata_requests = self._get_bound_requests("start_load_kv")
+        if getattr(self, "_reuse_live_prefix", False):
+            previous, self._last_worker_loads = self._last_worker_loads, {}
         if not metadata_requests:
             _ttft_log(
                 "start_load_kv_skip",
@@ -992,6 +1126,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if packed_kv.enabled() and len(layer_jobs) != self._packed_num_layers:
             raise RuntimeError(f"DKV incomplete load: {len(layer_jobs)} of {self._packed_num_layers} layers")
 
+        if getattr(self, "_reuse_live_prefix", False) and layer_jobs and not self._layer_load_futures:
+            self._last_worker_loads = {r.req_id: r for r in requests}
+            if previous and any(r.live_source for r in requests):
+                copied = self._copy_live_prefix(previous, requests, layer_jobs)
+                requests = [r for r in requests if r.req_id not in copied]
+                if not requests:
+                    return
+
         def load_jobs():
             for req in requests:
                 yield req, self._submit_cross_layer_preload(req, layer_jobs)
@@ -1000,6 +1142,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # first, so it can run while later layers are still being loaded.
         if self._pinned_layer_load:
             jobs = list(load_jobs())
+            if len(jobs) > 1 and getattr(self, "_share_prefix_load", False):
+                jobs = self._coalesce_prefix_jobs(jobs)
             order = ((job, layer) for layer in layer_jobs for job in jobs)
         else:
             order = ((job, layer) for job in load_jobs() for layer in layer_jobs)
@@ -1013,11 +1157,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 stage_future,
                 preload_future,
             )
+            load = self._load_shared_layer if isinstance(req, tuple) else self._load_and_inject
             if self._load_executor is None or self._should_sync_layer(layer_name):
-                self._load_and_inject(*args)
+                load(*args)
                 sync_layer_count += 1
                 continue
-            future = self._load_executor.submit(self._load_and_inject, *args)
+            future = self._load_executor.submit(load, *args)
             with self._futures_lock:
                 self._layer_load_futures.setdefault(layer_name, []).append(future)
             async_layer_count += 1
@@ -1180,6 +1325,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 self._poll_async_store_completion(block=False)
             _ttft_log("wait_for_save_defer_store_publish")
             return
+        staging_error = None
         while True:
             with self._futures_lock:
                 futures = list(self._save_futures)
@@ -1190,11 +1336,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 try:
                     f.result()
                 except Exception as exc:
+                    staging_error = exc
                     logger.warning(
                         "[v1_engine] wait_for_save failed: err=%s",
                         exc,
                     )
         self._flush_pending_write_tasks()
+        pipeline = getattr(self, "_write_pipeline", None)
+        if pipeline is not None:
+            pipeline.drain()
+            if staging_error is not None:
+                raise RuntimeError("KV staging failed before publication") from staging_error
         self._flush_storage_writes()
         self._finalize_pending_meta()
         return
@@ -1230,6 +1382,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             for pool in (self._save_executor, self._load_executor, self._stage_executor):
                 if pool is not None:
                     pool.shutdown(wait=True)
+            pipeline = getattr(self, "_write_pipeline", None)
+            if pipeline is not None:
+                pipeline.close()
             if self._v1_storage is not None:
                 self._v1_storage.close()
 
@@ -2011,6 +2166,12 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     min(available_tokens, target_tokens),
                 )
 
+        if getattr(self, "_reuse_live_prefix", False):
+            # A single step of history. No added lifetime for model KV pages.
+            loads = [r for r in meta.requests if not r.is_store]
+            live_prefix.authorize(self._last_scheduled_loads, loads, scheduler_output,
+                                  self._request_block_ids, self._block_size)
+            self._last_scheduled_loads = {r.req_id: r for r in loads}
         for req_id in emitted_load_req_ids:
             self._requests_need_load.pop(req_id, None)
         try:
@@ -2066,6 +2227,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._flush_buffered_writes(req_id)
         self._requests_need_load.pop(req_id, None)
         self._requests.pop(req_id, None)
+        getattr(self, "_last_scheduled_loads", {}).pop(req_id, None)
         self._request_block_ids.pop(req_id, None)
         self._radix_matches.pop(req_id, None)
         self._request_store_emitted_tokens.pop(req_id, None)
@@ -2557,7 +2719,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 chunk_hashes,
             )
         if self._radix_chunked_storage:
-            checkpoint_indices = self._radix_checkpoint_indices(len(chunk_hashes))
+            checkpoint_indices = self._radix_checkpoint_indices(len(chunk_hashes), chunk_ends)
             exists_list: Optional[list[bool]] = None
             if self._v1_meta_batch_probe and len(checkpoint_indices) > 1:
                 try:
@@ -2685,15 +2847,27 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return bool(getattr(self, "_allow_partial_ready_match", False))
         return False
 
-    def _radix_checkpoint_indices(self, chunk_count: int) -> list[int]:
+    def _radix_tail_split(self, ends: list[int]) -> bool:
+        if not getattr(self, "_radix_tail_checkpoint", False) or len(ends) < 2:
+            return False
+        # The previous complete chunk must be inside the final group.
+        return (
+            (len(ends) - 1) % self._radix_store_every_n != 0
+            and 0 < ends[-1] - ends[-2] < self._radix_chunk_tokens
+        )
+
+    def _radix_checkpoint_indices(
+        self, chunk_count: int, ends: Optional[list[int]] = None
+    ) -> list[int]:
         if chunk_count <= 0:
             return []
         if not self._radix_store_intermediate:
             return [chunk_count - 1]
+        extra = chunk_count - 2 if ends and self._radix_tail_split(ends) else -1
         out: list[int] = []
         for i in range(chunk_count):
             is_last = i == chunk_count - 1
-            if not is_last and self._radix_store_every_n > 1:
+            if i != extra and not is_last and self._radix_store_every_n > 1:
                 if ((i + 1) % self._radix_store_every_n) != 0:
                     continue
             out.append(i)
@@ -2705,7 +2879,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         if not match.chunk_ends:
             return []
         out: list[tuple[int, str]] = []
-        for i in self._radix_checkpoint_indices(len(match.chunk_ends)):
+        for i in self._radix_checkpoint_indices(len(match.chunk_ends), match.chunk_ends):
             end_idx = match.chunk_ends[i]
             h = match.chunk_hashes[i]
             if self._v1_meta is not None and i <= match.matched_index:
@@ -2795,7 +2969,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         are block-aligned global prefix coordinates.
         """
         ranges: list[tuple[int, int, int, str]] = []
-        checkpoint_indices = self._radix_checkpoint_indices(len(match.chunk_ends))
+        checkpoint_indices = self._radix_checkpoint_indices(len(match.chunk_ends), match.chunk_ends)
         prev_aligned = 0
         for i in checkpoint_indices:
             end_idx = match.chunk_ends[i]
@@ -2820,6 +2994,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             chunk_hashes.append(h)
             prev_hash = h
             cursor = end_idx
+        if self._radix_tail_split(chunk_ends):
+            # An old, unsplit record ends at the same token but starts earlier.
+            # Name only the short suffix separately, after building the chain.
+            # All other stored ranges keep their existing identities.
+            chunk_hashes[-1] += f"-s{chunk_ends[-2]:x}"
         return chunk_ends, chunk_hashes
 
     def _radix_chunk_ends(self, token_ids: list[int]) -> list[int]:
@@ -3366,6 +3545,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     pending[folder].failed = True
                     rejected[folder] = pending[folder]
             else:
+                if getattr(self, "_retire_published_stores", False):
+                    self._retire_confirmed_stores(batch)
                 for folder, *_ in batch:
                     rel = os.path.basename(folder)
                     self._cache_offset_manifest(rel, manifests[rel])
@@ -3382,6 +3563,22 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     for path in entry.layer_paths.values():
                         self._offset_meta_cache.pop(path, None)
             self._publish_pending_hashes(rejected)
+
+    def _retire_confirmed_stores(self, batch):
+        # Only sync publication can retire entries here. For a chunk the
+        # folder encodes all preceding tokens. Successful atomic publication
+        # covers all siblings requesting that same chunk at the same offset.
+        done = {(folder, length) for folder, length, *_ in batch}
+        with self._pending_store_lock:
+            finished = [
+                key for key, req in self._pending_store_reqs.items()
+                if req.store_slots_local and (req.folder_abs, key[-1]) in done
+            ]
+            for key in finished:
+                del self._pending_store_reqs[key]
+            # Removing completed entries introduces no work. Keep the revision
+            # so that an idle step can still skip the remaining, planned layers.
+            # Errors and new requests independently invalidate the revision.
 
     def _publish_pending_hashes(self, pending: dict[str, _PendingMeta]) -> None:
         if self._v1_meta is None:
@@ -4170,7 +4367,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         layer: torch.Tensor,
         slots: torch.Tensor,
         ranges: list[tuple[int, int, str]],
-        records: list[Optional[bytes]],
+        records: list[Optional[bytes]] | _DirectLayer,
         staging: _SaveStagingSlot,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Pack exact raw K/V payloads in slot order. Do not modify the destination."""
@@ -4220,23 +4417,52 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         import numpy as np
 
         host = staging.host[:size].view(2, count, row_bytes).numpy()
-        cursor = 0
-        for (start, end, _), data in zip(ranges, records):
-            if start != cursor or not start < end <= count or data is None:
+        if isinstance(records, _DirectLayer):
+            targets = []
+            cursor = 0
+            for path, (start, end, _) in zip(records.paths, ranges):
+                if start != cursor or not start < end <= count:
+                    return None
+                header = self._RAW_HEADER.pack(
+                    self._RAW_MAGIC, self._RAW_VERSION, dtype_code, 3
+                ) + struct.pack("<III", 2, end - start, width)
+                targets.append(LayerRead(
+                    path, header, memoryview(host[0, start:end]).cast("B"),
+                    memoryview(host[1, start:end]).cast("B"),
+                ))
+                cursor = end
+            if cursor != count:
                 return None
-            header = self._RAW_HEADER.pack(
-                self._RAW_MAGIC, self._RAW_VERSION, dtype_code, 3
-            )
-            header += struct.pack("<III", 2, end - start, width)
-            if len(data) != len(header) + 2 * (
-                end - start
-            ) * row_bytes or not data.startswith(header):
+            read = getattr(self._v1_storage, "read_layer_into", None)
+            if not callable(read):
                 return None
-            raw = np.frombuffer(data, dtype=np.uint8, offset=len(header))
-            host[:, start:end, :] = raw.reshape(2, end - start, row_bytes)
-            cursor = end
-        if cursor != count:
-            return None
+            start_time = time.perf_counter()
+            try:
+                from_file = read(targets)
+            except (OSError, BufferError, ValueError, NotImplementedError):
+                return None
+            records.read_ms = (time.perf_counter() - start_time) * 1000.0
+            if from_file is None:
+                return None
+            records.from_file = from_file
+        else:
+            cursor = 0
+            for (start, end, _), data in zip(ranges, records):
+                if start != cursor or not start < end <= count or data is None:
+                    return None
+                header = self._RAW_HEADER.pack(
+                    self._RAW_MAGIC, self._RAW_VERSION, dtype_code, 3
+                )
+                header += struct.pack("<III", 2, end - start, width)
+                if len(data) != len(header) + 2 * (
+                    end - start
+                ) * row_bytes or not data.startswith(header):
+                    return None
+                raw = np.frombuffer(data, dtype=np.uint8, offset=len(header))
+                host[:, start:end, :] = raw.reshape(2, end - start, row_bytes)
+                cursor = end
+            if cursor != count:
+                return None
         indices = staging.host_slots[:count]
         indices.copy_(slots)
         return (
@@ -4245,12 +4471,192 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             indices,
         )
 
+    def _copy_live_prefix(self, previous, requests, layer_jobs):
+        """Copy from active pages in place, before attention, on the model stream."""
+        block = self._block_size
+        first = layer_jobs[0][1]
+        if (not first.is_cuda or not self._save_staging_enabled
+                or not self._share_layer_buffers or self._offset_batch_read):
+            return set()
+        plan = live_prefix.plan(previous, requests, block, first.shape[0])
+        if not plan:
+            return set()
+        views = []
+        for name, layer, attn, stage in layer_jobs:
+            if (stage is not None or _is_mla_attention_metadata(attn)
+                    or first.shape != layer.shape or first.dtype != layer.dtype
+                    or first.device != layer.device):
+                return set()
+            flat = live_prefix.physical_view(layer, block)
+            if flat is None:
+                return set()
+            views.append((name, flat))
+        copied = set()
+        with torch.inference_mode():
+            for source, rows in plan:
+                start = time.perf_counter()
+                count = len(source.pages)
+                width = views[0][1].shape[1]
+                nbytes = count * width * first.element_size()
+                slot = self._take_shared_slot(load=True)
+                if slot is None:
+                    break
+                try:
+                    if (slot.device.device != first.device or nbytes > slot.device.nbytes
+                            or (len(rows)+1)*count > min(slot.slots.numel(), slot.host_slots.numel())):
+                        continue
+                    table = [source.pages] + [dest for _, dest in rows]
+                    size = count * len(table)
+                    host = slot.host_slots[:size].view(len(table), count)
+                    host.copy_(torch.tensor(table, dtype=torch.long, device="cpu"))
+                    indices = slot.slots[:size].view_as(host)
+                    scratch = slot.device[:nbytes].view(first.dtype).view(count, width)
+                    stream = torch.cuda.current_stream(first.device)
+                    try:
+                        indices.copy_(host, non_blocking=True)
+                        for _, view in views:
+                            live_prefix.copy_pages(view, indices, scratch)
+                    finally:
+                        # Do not recycle this slot (or authorize freeing source
+                        # pages) until every layer in this group has finished.
+                        slot.copied.record(stream)
+                        slot.copied.synchronize()
+                finally:
+                    self._return_shared_slot(slot)
+                self._verify_live_copy(rows, layer_jobs)
+                took = (time.perf_counter() - start)*1000.0
+                for req, _ in rows:
+                    copied.add(req.req_id)
+                    chunks = len(req.radix_chunk_ranges)
+                    for name, _ in views:
+                        _ttft_log("load_and_inject", req=req.req_id, layer=name,
+                                  result="ok_packed", chunks=chunks, tokens=req.slot_mapping.numel(),
+                                  file_segments=0, cached_segments=0, shared_segments=chunks,
+                                  live_segments=chunks, live_group_ms=round(took, 3))
+        return copied
+
+    def _verify_live_copy(self, rows, layer_jobs):
+        """Optional diagnostic hook. No device readback on performance runs."""
+
+    def _coalesce_prefix_jobs(self, jobs):
+        """Only merge complete, identical LOAD paths within this forward.
+
+        No cross-step reuse, no concatenation of partly matching requests
+        and no shared writable KV slots. Check tokens once, before fan-out.
+        """
+        if not (self._radix_enable and self._radix_chunked_storage
+                and self._radix_request_batch_io and not self._offset_batch_read):
+            return jobs
+        by_path = {}
+        groups = []
+        for req, preload in jobs:
+            spans = req.radix_chunk_ranges
+            if (preload is not None or req.is_store or not spans
+                    or req.token_ids.device.type != "cpu"
+                    or req.slot_mapping.device.type != "cpu"
+                    or req.slot_mapping.dtype not in (torch.int32, torch.int64)
+                    or req.slot_mapping.ndim != 1
+                    or req.slot_mapping.numel() != spans[-1][1]
+                    or req.token_ids.numel() != spans[-1][1]):
+                groups.append(([(req, preload)], None))
+                continue
+            key = (req.folder_abs, tuple(req.mm_hashes), tuple(map(tuple, spans)))
+            previous = by_path.get(key)
+            if previous is None:
+                by_path[key] = previous = []
+                groups.append((previous, key))
+            previous.append((req, preload))
+        merged = []
+        for group, key in groups:
+            if len(group) < 2 or not key:
+                merged.extend(group)
+                continue
+            reqs = tuple(req for req, _ in group)
+            n = reqs[0].slot_mapping.numel()
+            if (not n or n * len(reqs) > 1 << 17
+                    or any(not torch.equal(q.token_ids, reqs[0].token_ids) for q in reqs[1:])):
+                merged.extend(group)
+                continue
+            # Verify that every receiving block belongs to a single request.
+            # The connector constructs slot mappings in whole blocks.
+            block = self._block_size
+            if n % block:
+                merged.extend(group)
+                continue
+            slots = torch.cat([q.slot_mapping for q in reqs]).view(-1, block)
+            starts = slots[:, 0]
+            if (int(starts.min()) < 0 or starts.remainder(block).any()
+                    or starts.unique().numel() != starts.numel()
+                    or not torch.equal(slots, starts[:, None] + torch.arange(block))):
+                merged.extend(group)
+                continue
+            merged.append((reqs, None))
+        return merged
+
+    def _load_shared_layer(
+        self, layer_name, layer, reqs, attn_metadata, stage_future=None, preload_future=None
+    ) -> None:
+        """One host read and one data transfer. One destination map per request."""
+        start = time.perf_counter()
+        ranges = reqs[0].radix_chunk_ranges
+        paths = []
+        if self._v1_storage is not None and stage_future is None and preload_future is None:
+            for _, _, h in ranges:
+                candidates = self._get_kv_load_candidates(h, layer_name)
+                if len(candidates) != 1 or candidates[0][1] != "raw":
+                    break
+                paths.append(candidates[0][0])
+        if paths and len(paths) == len(ranges):
+            meta_ms = (time.perf_counter() - start) * 1000.0
+            records = _DirectLayer(paths, followers=reqs[1:])
+            with self._storage_request_trace([q.req_id for q in reqs]):
+                ok = self._inject_raw_layer(layer, reqs[0], ranges, records, attn_metadata)
+            if ok:
+                duration = (time.perf_counter() - start) * 1000.0
+                for i, req in enumerate(reqs):
+                    _ttft_log(
+                        "load_and_inject", req=req.req_id, layer=layer_name,
+                        result="ok_packed", chunks=len(ranges), tokens=req.slot_mapping.numel(),
+                        file_segments=0 if i else records.from_file,
+                        cached_segments=0 if i else len(paths) - records.from_file,
+                        shared_segments=len(paths) if i else 0,
+                        batch_meta_ms=f"{meta_ms:.3f}" if not i else "0",
+                        batch_download_ms=f"{records.read_ms:.3f}" if not i else "0",
+                        inject_ms=f"{duration - meta_ms - records.read_ms:.3f}" if not i else "0",
+                        elapsed_ms=f"{duration:.3f}",
+                    )
+                return
+        # A failed preparation never submits a partial group to CUDA.
+        for req in reqs:
+            self._load_and_inject(
+                layer_name, layer, req, attn_metadata, stage_future, preload_future
+            )
+
+    @staticmethod
+    def _shared_indices(records, indices, staging, capacity):
+        """All maps must fit the index memory already owned by the slot."""
+        if not isinstance(records, _DirectLayer) or not records.followers:
+            return indices
+        n = indices.numel()
+        size = (len(records.followers) + 1) * n
+        if size > min(staging.host_slots.numel(), staging.slots.numel()):
+            return None
+        maps = staging.host_slots[:size].view(-1, n)
+        for row, req in zip(maps[1:], records.followers, strict=True):
+            if req.slot_mapping.numel() != n:
+                return None
+            row.copy_(req.slot_mapping)
+        low, high = torch.aminmax(maps)
+        if int(low) < 0 or int(high) >= capacity:
+            raise IndexError("shared KV slot outside page pool")
+        return maps.flatten()
+
     def _inject_raw_layer(
         self,
         layer: torch.Tensor,
         req: _ReqMeta,
         ranges: list[tuple[int, int, str]],
-        records: list[Optional[bytes]],
+        records: list[Optional[bytes]] | _DirectLayer,
         attn_metadata: Any,
     ) -> bool:
         if (
@@ -4260,11 +4666,16 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             or _is_mla_attention_metadata(attn_metadata)
         ):
             return False
-        # One fixed slot per load worker, isolated from saves.
-        try:
-            staging = self._load_staging_pool.popleft()
-        except IndexError:
-            return False
+        shared = getattr(self, "_share_layer_buffers", False)
+        if shared:
+            staging = self._take_shared_slot(load=True)
+            if staging is None:
+                return False
+        else:
+            try:
+                staging = self._load_staging_pool.popleft()
+            except IndexError:
+                return False
         reusable = True
         try:
             if staging.device.device != layer.device:
@@ -4276,17 +4687,25 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 if packed is None:
                     return False
                 view, host, indices = packed
+                count = indices.numel()
+                if isinstance(records, _DirectLayer) and records.followers:
+                    capacity = view.shape[0] * view.shape[2] if packed_kv.enabled() else view.shape[1]
+                    indices = self._shared_indices(records, indices, staging, capacity)
+                    if indices is None:
+                        return False
                 reusable = False
                 with torch.cuda.stream(staging.stream):
                     buf = staging.device[: host.nbytes].view(layer.dtype).view_as(host)
                     device_slots = staging.slots[: indices.numel()]
                     device_slots.copy_(indices, non_blocking=True)
                     buf.copy_(host, non_blocking=True)
-                    if packed_kv.enabled():
-                        packed_kv.inject(view, buf, device_slots)
-                    else:
-                        device_slots.clamp_(0, view.shape[1] - 1)
-                        view.index_copy_(1, device_slots, buf)
+                    targets = (device_slots,) if indices.numel() == count else device_slots.split(count)
+                    for dest in targets:
+                        if packed_kv.enabled():
+                            packed_kv.inject(view, buf, dest)
+                        else:
+                            dest.clamp_(0, view.shape[1] - 1)
+                            view.index_copy_(1, dest, buf)
                     staging.copied.record()
                 # A completed layer future guarantees visibility to attention
                 # and permits both halves of the staging slot to be reused.
@@ -4295,7 +4714,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             return True
         finally:
             if reusable:
-                self._load_staging_pool.append(staging)
+                if shared:
+                    self._return_shared_slot(staging)
+                else:
+                    self._load_staging_pool.append(staging)
 
     def _load_and_inject(
         self,
@@ -4440,6 +4862,34 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                         )
 
                 rel_paths = [spec[3] for spec in direct_specs]
+                can_pack = (
+                    not loaded_by_range and not offset_specs
+                    and len(direct_specs) == len(valid_ranges)
+                    and all(spec[4] == "raw" and spec[:3] == span
+                            for spec, span in zip(direct_specs, valid_ranges))
+                )
+                if can_pack and rel_paths and getattr(self, "_direct_layer_read", False):
+                    direct = _DirectLayer(rel_paths)
+                    begin = time.perf_counter()
+                    with self._storage_request_trace(req.req_id):
+                        ok = self._inject_raw_layer(
+                            kv_cache_layer, req, valid_ranges, direct, attn_metadata
+                        )
+                    if ok:
+                        duration = (time.perf_counter() - begin) * 1000.0
+                        self._trace_pipeline("load_end_chunked", layer_name, req)
+                        _ttft_log(
+                            "load_and_inject", req=req.req_id, layer=layer_name,
+                            result="ok_packed", chunks=len(valid_ranges),
+                            tokens=int(req.slot_mapping.numel()),
+                            file_segments=direct.from_file,
+                            cached_segments=len(direct) - direct.from_file,
+                            batch_meta_ms=f"{batch_meta_ms:.3f}",
+                            batch_download_ms=f"{direct.read_ms:.3f}",
+                            inject_ms=f"{duration - direct.read_ms:.3f}",
+                            elapsed_ms=f"{(time.perf_counter() - trace_start) * 1000.0:.3f}",
+                        )
+                        return
                 raw_list = None
                 if rel_paths:
                     try:
@@ -4452,12 +4902,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     except Exception:
                         raw_list = None
                 if raw_list is not None and len(raw_list) == len(direct_specs):
-                    if (
-                        not loaded_by_range and not offset_specs
-                        and len(direct_specs) == len(valid_ranges)
-                        and all(spec[4] == "raw" and spec[:3] == span
-                                for spec, span in zip(direct_specs, valid_ranges))
-                    ):
+                    if can_pack:
                         inject_start = time.perf_counter()
                         if self._inject_raw_layer(
                             kv_cache_layer, req, valid_ranges, raw_list, attn_metadata
@@ -4727,6 +5172,15 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         digest = hashlib.blake2b(str(rel_path).encode("utf-8"), digest_size=8).digest()
         return int.from_bytes(digest, "big") % shards
 
+    def _stage_shard_id(self, task: _LayerWritePlan) -> int:
+        if task.ready_event is None:
+            return self._write_shard_id(task.rel_path)
+        if getattr(self, "_balance_save_layers", False):
+            i = self._extract_layer_index(task.layer_name)
+            if i is not None:
+                return i % self._save_flush_shards
+        return self._write_shard_id(task.layer_name)
+
     def _enqueue_write_tasks(self, tasks: list[_LayerWritePlan]) -> None:
         if not tasks:
             return
@@ -4739,8 +5193,7 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._mark_async_store_started(req_ids)
         grouped: dict[int, list[_LayerWritePlan]] = {}
         for task in tasks:
-            key = task.layer_name if task.ready_event is not None else task.rel_path
-            grouped.setdefault(self._write_shard_id(key), []).append(task)
+            grouped.setdefault(self._stage_shard_id(task), []).append(task)
 
         scheduled_futures: list[Any] = []
         for shard_id, shard_tasks in grouped.items():
@@ -4797,7 +5250,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 shard.clear()
             merged = self._build_layer_write_tasks_from_plans(plans)
             if merged:
-                self._commit_layer_write_tasks(merged)
+                pipeline = getattr(self, "_write_pipeline", None)
+                if pipeline is None:
+                    self._commit_layer_write_tasks(merged)
+                else:
+                    pipeline.submit(shard_id, merged)
 
     def _reserve_write_progress(self, rel_path: str, num_tokens: int) -> bool:
         with self._pending_write_lock:
@@ -5010,9 +5467,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         # Each shard holds a staging slot until it has made an independent
         # serialized copy. The producer event orders reads of the paged KV.
-        try:
-            staging = self._save_staging_pool.popleft()
-        except IndexError:
+        staging = self._take_shared_slot(load=False)
+        if staging is None:
             stream = torch.cuda.current_stream(plan.kv_layer.device)
             stream.wait_event(plan.ready_event)
             cache = _extract_kv_from_layer(plan.kv_layer, slots, plan.attn_metadata)
@@ -5034,13 +5490,17 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             yield host
         finally:
             if completed:
-                self._save_staging_pool.append(staging)
+                self._return_shared_slot(staging)
 
     def _gather_layer_into_staging(
         self, plan: _LayerWritePlan, slots: torch.Tensor, staging: _SaveStagingSlot
     ) -> torch.Tensor:
         layer = plan.kv_layer
         if packed_kv.enabled():
+            if getattr(self, "_packed_save_into", False):
+                saved = packed_kv.gather_into(layer, slots, staging)
+                if saved is not None:
+                    return saved
             return packed_kv.gather(layer, slots)
         mla = _is_mla_attention_metadata(plan.attn_metadata)
         token_axis = 0 if mla else 1
@@ -5706,15 +6166,22 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                 # regions. Serialize a subrange directly in the existing format.
                 key, value = cpu.unbind()
                 if key.is_contiguous() and value.is_contiguous():
-                    return b"".join((
+                    return self._pack_raw_record(
                         header,
                         memoryview(key.view(torch.uint8).numpy()).cast("B"),
                         memoryview(value.view(torch.uint8).numpy()).cast("B"),
-                    ))
+                    )
             byte_view = cpu.contiguous().view(torch.uint8)
-            return b"".join((header, memoryview(byte_view.numpy()).cast("B")))
+            return self._pack_raw_record(header, memoryview(byte_view.numpy()).cast("B"))
         except Exception:
             return None
+
+    def _pack_raw_record(self, header, *parts):
+        # The caller owns all source slices through this synchronous copy.
+        # libdeflate and the application cache still receive immutable bytes.
+        if getattr(self, "_parallel_pack", False) and len(parts[0]) >= (64 << 10):
+            return _parallel_join(header, *parts)
+        return b"".join((header, *parts))
 
     def _deserialize_kv_raw(self, data: bytes) -> Optional[torch.Tensor]:
         try:

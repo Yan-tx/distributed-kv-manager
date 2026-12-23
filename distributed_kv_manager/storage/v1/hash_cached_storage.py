@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 import torch
 
 from distributed_kv_manager.storage.base import AbstractStorage
+from distributed_kv_manager.storage.v1.layer_read import LayerRead
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,10 @@ class V1HashDRAMCache:
             else:
                 self._stats["misses"] += 1
             return data
+
+    def note_streamed(self, count: int) -> None:
+        with self._lock:
+            self._stats["streamed"] = self._stats.get("streamed", 0) + count
 
     def put(self, file_path: str, data: bytes, *, source: str = "read") -> bool:
         if data is None:
@@ -202,6 +207,34 @@ class V1HashDRAMCache:
             return out
 
 
+class _RecentReads:
+    """Bound the second-touch window by bytes read and by entry count."""
+
+    def __init__(self, capacity: int) -> None:
+        self._limit = capacity
+        self._position = 0
+        self._seen: OrderedDict[str, int] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def repeated(self, targets: list[LayerRead]) -> bool:
+        # One entry per file path (including the layer), not one per hash.
+        # Repeated reads of a small working set can use ordinary admission.
+        with self._lock:
+            hot = False
+            for t in targets:
+                previous = self._seen.pop(t.path, None)
+                if previous is not None and self._position - previous < self._limit:
+                    hot = True
+                self._position += t.size
+                self._seen[t.path] = self._position
+                while self._seen and (
+                    len(self._seen) > 8192
+                    or self._position - next(iter(self._seen.values())) >= self._limit
+                ):
+                    self._seen.popitem(last=False)
+            return hot
+
+
 class V1HashCachedStorage(AbstractStorage):
     """基于 hash 目录的 DRAM 缓存封装，仅用于 v1 per-layer safetensors。
 
@@ -216,7 +249,12 @@ class V1HashCachedStorage(AbstractStorage):
         capacity_bytes: int,
         admission_policy: str | None = None,
         max_group_fraction: float | None = None,
+        admit_repeat_reads: bool = False,
     ) -> None:
+        self._recent_reads = (
+            _RecentReads(capacity_bytes)
+            if admit_repeat_reads is True and capacity_bytes > 0 else None
+        )
         self._backend = backend
         if admission_policy is None:
             admission_policy = os.getenv("DKV_V1_DRAM_CACHE_ADMISSION", "always")
@@ -417,6 +455,41 @@ class V1HashCachedStorage(AbstractStorage):
                 self._cache.put(path, data, source="write")
         self._maybe_log_cache_stats("upload_batch_with_info")
         return results
+
+    def read_layer_into(self, targets: list[LayerRead]) -> Optional[int]:
+        """Keep existing hits. Streaming misses never retain borrowed storage."""
+        read = getattr(self._backend, "read_layer_into", None)
+        if not callable(read):
+            return None
+        missing = []
+        for t in targets:
+            data = self._cache.get(t.path)
+            if data is None:
+                missing.append(t)
+            elif not t.copy_from(data):
+                return None
+        if not missing:
+            return 0
+        if self._recent_reads is not None and self._recent_reads.repeated(missing):
+            # A second touch within a cacheful of misses warrants an owned
+            # immutable copy. Never retain views into a borrowed staging slot.
+            fetch = getattr(self._backend, "download_batch", None)
+            if not callable(fetch):
+                return None
+            records = fetch([t.path for t in missing])
+            if records is None or len(records) != len(missing):
+                return None
+            for t, data in zip(missing, records):
+                if data is None or not t.copy_from(data):
+                    return None
+            for t, data in zip(missing, records):
+                self._cache.put(t.path, data, source="read")
+            return len(missing)
+        count = read(missing)
+        if count is not None:
+            self._cache.note_streamed(count)
+            self._maybe_log_cache_stats("read_layer_into")
+        return count
 
     def download_batch(self, file_paths: list[str]) -> Optional[list[Optional[bytes]]]:
         fn = getattr(self._backend, "download_batch", None)
