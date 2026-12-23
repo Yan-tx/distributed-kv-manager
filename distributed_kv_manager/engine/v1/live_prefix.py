@@ -82,6 +82,11 @@ def authorize(previous, loads, scheduled, block_ids, block):
     """Attach a source only when both scheduler steps agree about ownership."""
     if not previous or not loads:
         return
+    # The last prefix folder must agree for complete matches. Avoid walking
+    # page tables and segment descriptors when documents are unrelated.
+    prior_folders = {r.folder_abs for r in previous.values() if r.folder_abs}
+    if not any(r.folder_abs in prior_folders for r in loads):
+        return
     cached = getattr(scheduled, "scheduled_cached_reqs", None)
     ids = getattr(cached, "req_ids", ())
     computed = getattr(cached, "num_computed_tokens", ())

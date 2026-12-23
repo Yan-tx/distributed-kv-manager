@@ -698,6 +698,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             and self._get_kv_transfer_value("v1_reuse_live_prefix", False) is True
             and packed_kv.enabled() and live_prefix.supported(vllm_config)
         )
+        self._skip_empty_save = (
+            self._get_kv_transfer_value("v1_skip_empty_save", False) is True
+        )
         self._last_scheduled_loads = {}
         self._last_worker_loads = {}
         self._skip_idle_layers = (
@@ -1077,7 +1080,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         stage_submit_count = 0
         metadata_requests = self._get_bound_requests("start_load_kv")
         if getattr(self, "_reuse_live_prefix", False):
-            previous, self._last_worker_loads = self._last_worker_loads, {}
+            previous = self._last_worker_loads
+            if previous:
+                self._last_worker_loads = {}
         if not metadata_requests:
             _ttft_log(
                 "start_load_kv_skip",
@@ -1142,7 +1147,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
         # first, so it can run while later layers are still being loaded.
         if self._pinned_layer_load:
             jobs = list(load_jobs())
-            if len(jobs) > 1 and getattr(self, "_share_prefix_load", False):
+            if (len(jobs) > 1 and getattr(self, "_share_prefix_load", False)
+                    and len({r.folder_abs for r, _ in jobs}) < len(jobs)):
                 jobs = self._coalesce_prefix_jobs(jobs)
             order = ((job, layer) for layer in layer_jobs for job in jobs)
         else:
@@ -1310,7 +1316,32 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             with self._futures_lock:
                 self._save_futures.append(future)
 
+    def _empty_sync_save(self) -> bool:
+        # Called on the model thread after layer callbacks. In this mode only
+        # this thread submits tasks. A running writer is represented by its
+        # future until wait_for_save has joined it. Preserve retries, partial
+        # manifests, buffered writes, close() and all asynchronous paths.
+        if (self._async_store_publish or self._write_pipeline is not None
+                or not self._retire_published_stores or not self._defer_save_commit
+                or not self._radix_request_batch_io or not self._radix_enable
+                or self._closing.is_set() or not getattr(self, "_expected_append_layers", None)
+                or self._save_executor is None or not self._radix_chunked_storage):
+            return False
+        with self._futures_lock:
+            if self._save_futures:
+                return False
+        with self._pending_store_lock:
+            if self._pending_store_reqs:
+                return False
+        return (not self._pending_meta and not self._offset_manifest_pending
+                and not self._radix_buffered_writes_map and not self._radix_buffered_total_bytes
+                and not self._write_reserved_tokens
+                and not any(self._pending_write_shards)
+                and not any(self._pending_write_shard_scheduled))
+
     def wait_for_save(self):
+        if getattr(self, "_skip_empty_save", False) and self._empty_sync_save():
+            return
         if self._save_executor is None:
             self._flush_pending_write_tasks()
             self._flush_storage_writes()
@@ -2168,10 +2199,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
 
         if getattr(self, "_reuse_live_prefix", False):
             # A single step of history. No added lifetime for model KV pages.
-            loads = [r for r in meta.requests if not r.is_store]
-            live_prefix.authorize(self._last_scheduled_loads, loads, scheduler_output,
-                                  self._request_block_ids, self._block_size)
-            self._last_scheduled_loads = {r.req_id: r for r in loads}
+            if meta.requests:
+                loads = [r for r in meta.requests if not r.is_store]
+                if loads and self._last_scheduled_loads:
+                    live_prefix.authorize(self._last_scheduled_loads, loads, scheduler_output,
+                                          self._request_block_ids, self._block_size)
+                self._last_scheduled_loads = {r.req_id: r for r in loads}
+            elif self._last_scheduled_loads:
+                self._last_scheduled_loads.clear()
         for req_id in emitted_load_req_ids:
             self._requests_need_load.pop(req_id, None)
         try:
