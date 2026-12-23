@@ -118,6 +118,7 @@ class RadixAppendStorage(AbstractStorage):
         enable_dedupe: bool = False,
         write_workers: int = 1,
         fast_crc32: bool = False,
+        parallel_layer_reads: bool = False,
     ) -> None:
         self.base_dir = base_dir
         self._payload_crc32 = _select_payload_crc32(fast_crc32 is True)
@@ -128,6 +129,7 @@ class RadixAppendStorage(AbstractStorage):
             raise ValueError("max_open_files must be positive")
         self._max_open_files = max_open_files
         self._validate_crc = validate_crc
+        self._parallel_layer_reads = parallel_layer_reads is True
         self._fsync_writes = fsync_writes
         self._flush_writes = bool(flush_writes)
         self._async_writes = bool(async_writes)
@@ -240,7 +242,7 @@ class RadixAppendStorage(AbstractStorage):
             return state
 
     @contextmanager
-    def _locked_state(
+    def _pinned_state(
         self, data_file: str, create: bool
     ) -> Iterator[_FileState | None]:
         # Pin under the cache lock, but never wait for file I/O under that lock.
@@ -252,13 +254,23 @@ class RadixAppendStorage(AbstractStorage):
             yield None
             return
         try:
-            with state.lock:
-                yield state
+            yield state
         finally:
             with self._states_cv:
                 state.users -= 1
                 if not state.users:
                     self._states_cv.notify_all()
+
+    @contextmanager
+    def _locked_state(
+        self, data_file: str, create: bool
+    ) -> Iterator[_FileState | None]:
+        with self._pinned_state(data_file, create) as state:
+            if state is None:
+                yield None
+            else:
+                with state.lock:
+                    yield state
 
     @staticmethod
     def _matches_existing_payload(
@@ -742,25 +754,40 @@ class RadixAppendStorage(AbstractStorage):
         if any(self._get_data_file(t.path) != file for t in targets[1:]):
             return None
         self._flush_async_writes_for_read()
-        with self._locked_state(file, create=False) as state:
+        # Pin the handle against eviction and close even after releasing
+        # the per-file lock. The append log never overwrites a published
+        # payload. Replacement and deletion append new entries; recovery
+        # finishes before we snapshot any positions. A batch therefore
+        # observes a single committed index, including all alias offsets.
+        with self._pinned_state(file, create=False) as state:
             if state is None:
                 return None
-            self._ensure_index_loaded(state)
-            # preadv uses the descriptor, not the buffered file cursor.
-            state.handle.flush()
-            fd = state.handle.fileno()
-            for t in targets:
-                info = state.index.get(t.path)
-                if info is None or info.size != t.size:
-                    return None
-                header = bytearray(len(t.header))
-                n = os.preadv(fd, [header, t.key, t.value], info.offset)
-                if n != info.size or header != t.header:
-                    return None
-                if self._validate_crc:
-                    crc = zlib.crc32(t.key, zlib.crc32(header))
-                    if zlib.crc32(t.value, crc) & 0xFFFFFFFF != info.crc32:
+            with state.lock:
+                self._ensure_index_loaded(state)
+                state.handle.flush()
+                fd = state.handle.fileno()
+                positions = []
+                for t in targets:
+                    info = state.index.get(t.path)
+                    if info is None or info.size != t.size:
                         return None
+                    positions.append((info.offset, info.crc32))
+                if not self._parallel_layer_reads:
+                    return self._read_at(fd, targets, positions)
+            # preadv does not change the buffered file position. Callers
+            # have exclusive ownership of their own staging buffers.
+            return self._read_at(fd, targets, positions)
+
+    def _read_at(self, fd, targets, positions) -> Optional[int]:
+        for t, (offset, checksum) in zip(targets, positions, strict=True):
+            header = bytearray(len(t.header))
+            n = os.preadv(fd, [header, t.key, t.value], offset)
+            if n != t.size or header != t.header:
+                return None
+            if self._validate_crc:
+                crc = zlib.crc32(t.key, zlib.crc32(header))
+                if zlib.crc32(t.value, crc) & 0xFFFFFFFF != checksum:
+                    return None
         return len(targets)
 
     def download_batch(self, file_paths: list[str]) -> list[Optional[bytes]]:

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 import safetensors.torch
-from . import packed_kv, live_prefix
+from . import packed_kv, live_prefix, kv_move
 from .write_pipeline import WritePipeline
 
 try:
@@ -208,6 +208,7 @@ class _SaveStagingSlot:
     slots: torch.Tensor
     stream: torch.cuda.Stream
     copied: torch.cuda.Event
+    save_copied: Optional[torch.cuda.Event] = None
 
 
 @dataclass
@@ -743,6 +744,14 @@ class V1KVEngineImpl(KVConnectorBase_V1):
             self._get_kv_transfer_value("v1_share_layer_buffers", False) is True
         )
         self._save_staging_bytes = 0
+        # Save slots can also serve short reads. Only the copy submitted
+        # by a save worker should park its host thread while the GPU runs.
+        self._fused_kv_move = (
+            self._get_kv_transfer_value("v1_fused_kv_move", False) is True
+        )
+        self._block_save_wait = (
+            self._get_kv_transfer_value("v1_block_save_wait", False) is True
+        )
         self._packed_save_into = (
             self._get_kv_transfer_value("v1_packed_save_into", False) is True
         )
@@ -984,6 +993,8 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     slots=torch.empty(max_slots, dtype=torch.long, device=cache.device),
                     stream=torch.cuda.Stream(device=cache.device),
                     copied=torch.cuda.Event(),
+                    save_copied=(torch.cuda.Event(blocking=True)
+                                 if self._block_save_wait else None),
                 )
                 for _ in range(self._save_flush_shards)
             )
@@ -4740,7 +4751,9 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     targets = (device_slots,) if indices.numel() == count else device_slots.split(count)
                     for dest in targets:
                         if packed_kv.enabled():
-                            packed_kv.inject(view, buf, dest)
+                            if not (getattr(self, "_fused_kv_move", False)
+                                    and kv_move.restore_validated(view, buf, dest)):
+                                packed_kv.inject(view, buf, dest)
                         else:
                             dest.clamp_(0, view.shape[1] - 1)
                             view.index_copy_(1, dest, buf)
@@ -5522,8 +5535,11 @@ class V1KVEngineImpl(KVConnectorBase_V1):
                     host.copy_(cache, non_blocking=True)
                 else:
                     host = self._copy_to_pinned_cpu(cache)
-                staging.copied.record()
-            staging.copied.synchronize()
+                # This event is private to the checked-out slot. On a
+                # shared slot the load path continues to use copied.
+                copied = staging.save_copied if staging.save_copied is not None else staging.copied
+                copied.record()
+            copied.synchronize()
             completed = True
             yield host
         finally:
@@ -5535,6 +5551,10 @@ class V1KVEngineImpl(KVConnectorBase_V1):
     ) -> torch.Tensor:
         layer = plan.kv_layer
         if packed_kv.enabled():
+            if getattr(self, "_fused_kv_move", False):
+                moved = kv_move.save(layer, slots, staging)
+                if moved is not None:
+                    return moved
             if getattr(self, "_packed_save_into", False):
                 saved = packed_kv.gather_into(layer, slots, staging)
                 if saved is not None:
