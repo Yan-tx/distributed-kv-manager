@@ -14,4 +14,4 @@ authors = [{ name="Yan Tiexin", email="yan_tx@sjtu.edu.cn" }]
 dependencies = []
 
 [tool.setuptools.package-data]
-"distributed_kv_manager" = []
+"distributed_kv_manager.engine.v1" = ["*.cu", "*.c"]
