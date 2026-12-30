@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import json
 import threading
 import time
@@ -145,12 +146,26 @@ class V1MetadataClient:
         self._set_cached_hash_exists(folder_abs, True)
 
     def mark_batch_stored(
-        self, records: list[tuple[str, int, int, str, bytes]]
+        self, records: list[tuple[str, int, int, str, bytes]],
+        branches: Optional[dict[str, str]] = None,
+        page_tags: Optional[dict[str, bytes]] = None,
     ) -> None:
         """Commit manifests, metadata and readiness in the same transaction."""
         items = []
         for folder, tokens, size, manifest_key, manifest in records:
             meta, state = self._stored_metadata(folder, tokens, size)
+            if branches and folder in branches:
+                branch = branches[folder]
+                # The page tags already occur in the sorted key. Bind them to
+                # the commit without storing a second copy in the frontier.
+                tags = (page_tags or {}).get(folder, b"")
+                if tags:
+                    if not branch.endswith("/" + tags.hex() + "!" + os.path.basename(folder)):
+                        raise ValueError("inconsistent branch page tags")
+                    state["page_key_sha256"] = hashlib.sha256(branch.encode()).hexdigest()
+                else:
+                    state["branch_key"] = branch
+                items.append((branch, tokens.to_bytes(4, "big")))
             items.extend([
                 (manifest_key, manifest),
                 (folder, meta.pack()),
@@ -159,6 +174,29 @@ class V1MetadataClient:
         self._manager.put_raw_transaction(items)
         for folder, *_ in records:
             self._set_cached_hash_exists(folder, True)
+
+    def get_branch_candidates(self, starts, limit=1):
+        return self._manager.get_branch_candidates(starts, limit)
+
+    def validate_branch(self, folder, key, end):
+        # The lookup is only a hint. Revalidate expiry and the *same* committed
+        # branch using fresh metadata. A missing state is never positive here.
+        raw, state_raw = self.get_raw_batch([folder, self._frontier_state_key(folder)])
+        state = self._decode_json_object(state_raw)
+        if not raw or not state:
+            return False
+        if key.startswith("__pages_v1__/"):
+            if state.get("page_key_sha256") != hashlib.sha256(key.encode()).hexdigest():
+                return False
+        elif state.get("branch_key") != key:
+            return False
+        meta = KVMetadata.unpack(raw)
+        return (state.get("readiness") == "FULL_READY" and state.get("num_tokens") == end
+                and state.get("file_size") == meta.file_size > 0 and meta.status == 1
+                and not meta.is_expired() and meta.token_idx == str(end)
+                # The full folder is already checked by the etcd key and
+                # branch key. The legacy value contains only 128 bytes.
+                and meta.file_path.encode("utf-8") == folder.encode("utf-8")[:128])
 
     def _stored_metadata(
         self,

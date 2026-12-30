@@ -142,6 +142,13 @@ class V1Storage:
             return bool(del_fn(file_path))
         return False
 
+    def flush_for_publication(self) -> None:
+        flush = getattr(self._backend, "flush_for_publication", None)
+        if callable(flush):
+            flush()
+        else:
+            self._backend.flush()
+
     def flush(self) -> None:
         flush_fn = getattr(self._backend, "flush", None)
         if callable(flush_fn):
@@ -210,11 +217,36 @@ def create_v1_storage(config) -> V1Storage:
             )
         except Exception:
             max_group_fraction = None
+        shared = None
+        if getattr(kvt, "v1_shared_cache", False) is True:
+            import json, os
+            from .shared_cache import SharedCache
+            try:
+                model = getattr(kvt, "v1_shared_identity", None)
+                root = getattr(kvt, "v1_shared_root", None)
+                if not model or not root or kvt.remote_backend_type != "local" or kvt.layer_split_front != 0:
+                    raise ValueError("shared L1 needs a private root, model identity and local append log")
+                remote = os.path.realpath(kvt.remote_dir)
+                stat = os.stat(remote)
+                identity = json.dumps([model, remote, stat.st_dev, stat.st_ino,
+                    os.path.realpath(kvt.dkv_storage_path), kvt.radix_meta_prefix,
+                    kvt.radix_chunk_tokens, kvt.radix_store_every_n_chunks])
+                shared = SharedCache(root, identity, capacity_bytes,
+                    int(getattr(kvt, "v1_shared_record_bytes", None) or (4 << 20) + 19),
+                    protect_hot=getattr(kvt, "v1_protect_hot", False) is True,
+                    balance_cold=getattr(kvt, "v1_balance_cold", False) is True,
+                    mapped_windows=getattr(kvt, "v1_mapped_windows", False) is True)
+            except BaseException:
+                backend.close()
+                raise
         backend = V1HashCachedStorage(
             backend,
             capacity_bytes,
+            shared_cache=shared,
+            shared_windows=getattr(kvt, "v1_shared_windows", False) is True,
             admission_policy=admission_policy,
             max_group_fraction=max_group_fraction,
+            admit_per_record=getattr(kvt, "v1_admit_per_record", False) is True,
             admit_repeat_reads=getattr(kvt, "v1_admit_repeat_reads", False) is True,
         )
 

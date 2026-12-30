@@ -938,6 +938,14 @@ class V1LayeredStorage(AbstractStorage):
         finally:
             self._local.close()
 
+    def flush_for_publication(self) -> None:
+        # Never publish offsets after an unconfirmed append. Ordinary cleanup
+        # keeps its original best-effort semantics.
+        for backend in (self._local, self._remote):
+            flush = getattr(backend, "flush", None)
+            if callable(flush):
+                flush()
+
     def flush(self) -> None:
         for backend in (self._local, self._remote):
             flush_fn = getattr(backend, "flush", None)

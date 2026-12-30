@@ -502,6 +502,37 @@ class KVMetadataManager:
                     out.append(None)
             return out
 
+    def get_branch_candidates(self, starts: list[str], limit=1) -> list[tuple[str, bytes]]:
+        """Nested hex prefixes. At most 16 records in one read-only transaction."""
+        if (limit not in (1, 2) or not 1 <= len(starts) <= 16 // limit
+                or not starts[-1] or len(self.endpoints) > 1):
+            return []
+        root = f"{self.prefix}/"
+        bounds = [root + k for k in starts]
+        client = self._transaction_client()
+        if not self.endpoints:
+            rows = client.get_branch_candidates(bounds, limit)
+        else:
+            # The high endpoint 'g' follows all hexadecimal digits. Do not
+            # request DESCEND: etcd can sort the entire interval for limit=1.
+            from etcd3 import etcdrpc as rpc
+            ops = [rpc.RequestOp(request_range=rpc.RangeRequest(
+                      key=lo.encode(), range_end=(lo+"g").encode(), limit=limit))
+                   for lo in bounds]
+            try:
+                rsp = client.kvstub.Txn(rpc.TxnRequest(success=ops), client.timeout,
+                    credentials=client.call_credentials, metadata=client.metadata)
+                if not rsp.succeeded or len(rsp.responses) != len(ops):
+                    raise RuntimeError("incomplete branch lookup")
+                rows = [(item.key.decode(), item.value) for result in rsp.responses
+                        for item in result.response_range.kvs]
+            except Exception:
+                if self.connection_pool.reuse_single_endpoint:
+                    self.connection_pool.report_failure(client)
+                raise
+        return list(dict.fromkeys((k[len(root):], v) for k, v in rows
+                                  if k.startswith(bounds[-1])))
+
     def put_raw_transaction(self, items: list[tuple[str, bytes]]) -> None:
         """Publish a bounded batch on a single configured etcd endpoint."""
         if not self.endpoints:

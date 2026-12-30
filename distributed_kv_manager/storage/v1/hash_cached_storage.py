@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -217,14 +217,16 @@ class _RecentReads:
         self._lock = threading.Lock()
 
     def repeated(self, targets: list[LayerRead]) -> bool:
+        return any(self.touch(targets))
+
+    def touch(self, targets: list[LayerRead]) -> list[bool]:
         # One entry per file path (including the layer), not one per hash.
         # Repeated reads of a small working set can use ordinary admission.
         with self._lock:
-            hot = False
+            hot = []
             for t in targets:
                 previous = self._seen.pop(t.path, None)
-                if previous is not None and self._position - previous < self._limit:
-                    hot = True
+                hot.append(previous is not None and self._position - previous < self._limit)
                 self._position += t.size
                 self._seen[t.path] = self._position
                 while self._seen and (
@@ -250,7 +252,11 @@ class V1HashCachedStorage(AbstractStorage):
         admission_policy: str | None = None,
         max_group_fraction: float | None = None,
         admit_repeat_reads: bool = False,
+        admit_per_record: bool = False,
+        shared_cache=None,
+        shared_windows=False,
     ) -> None:
+        self._admit_per_record = admit_per_record is True
         self._recent_reads = (
             _RecentReads(capacity_bytes)
             if admit_repeat_reads is True and capacity_bytes > 0 else None
@@ -265,7 +271,13 @@ class V1HashCachedStorage(AbstractStorage):
                 )
             except Exception:
                 max_group_fraction = 1.0
-        self._cache = V1HashDRAMCache(
+        if shared_cache is not None and shared_cache.capacity != capacity_bytes:
+            raise ValueError("shared cache capacity mismatch")
+        self._staged = threading.local()
+        self._shared = shared_cache
+        self._shared_windows = shared_windows is True and shared_cache is not None
+        self._helpers = getattr(getattr(backend, "_remote", None), "_read_pool", None)
+        self._cache = shared_cache if shared_cache is not None else V1HashDRAMCache(
             capacity_bytes,
             admission_policy=admission_policy,
             max_group_fraction=max_group_fraction,
@@ -441,6 +453,15 @@ class V1HashCachedStorage(AbstractStorage):
         self._maybe_log_cache_stats("upload_batch")
         return results
 
+    @contextmanager
+    def already_admitted(self, paths):
+        previous = getattr(self._staged, "paths", ())
+        self._staged.paths = paths
+        try:
+            yield
+        finally:
+            self._staged.paths = previous
+
     def upload_batch_with_info(
         self, items: list[tuple[str, bytes]]
     ) -> Optional[list[Optional[tuple[int, int]]]]:
@@ -451,7 +472,7 @@ class V1HashCachedStorage(AbstractStorage):
         if results is None or len(results) != len(items):
             return results
         for (path, data), info in zip(items, results):
-            if info is not None:
+            if info is not None and path not in getattr(self._staged, "paths", ()):
                 self._cache.put(path, data, source="write")
         self._maybe_log_cache_stats("upload_batch_with_info")
         return results
@@ -461,15 +482,36 @@ class V1HashCachedStorage(AbstractStorage):
         read = getattr(self._backend, "read_layer_into", None)
         if not callable(read):
             return None
-        missing = []
-        for t in targets:
-            data = self._cache.get(t.path)
-            if data is None:
-                missing.append(t)
-            elif not t.copy_from(data):
-                return None
+        if self._shared_windows:
+            missing = self._shared.read_windows(targets, self._helpers)
+        elif self._shared is not None:
+            missing = self._shared.read_into(targets)
+        else:
+            missing = []
+            for t in targets:
+                data = self._cache.get(t.path)
+                if data is None:
+                    missing.append(t)
+                elif not t.copy_from(data):
+                    return None
         if not missing:
             return 0
+        if self._admit_per_record and self._recent_reads is not None:
+            # Preserve direct preadv even when a window mixes hot and cold
+            # records. A failed window must never train the admission filter.
+            count = read(missing)
+            if count != len(missing):
+                return None
+            repeated = self._recent_reads.touch(missing)
+            for target, hot in zip(missing, repeated, strict=True):
+                if hot and self._shared is not None:
+                    self._shared.promote(target)
+                elif hot:
+                    owned = b"".join((target.header, target.key, target.value))
+                    self._cache.put(target.path, owned, source="reuse")
+            self._cache.note_streamed(count)
+            self._maybe_log_cache_stats("read_layer_into")
+            return count
         if self._recent_reads is not None and self._recent_reads.repeated(missing):
             # A second touch within a cacheful of misses warrants an owned
             # immutable copy. Never retain views into a borrowed staging slot.
@@ -525,7 +567,18 @@ class V1HashCachedStorage(AbstractStorage):
         return self._cache.stats()
 
     def close(self) -> None:
-        self._backend.close()
+        try:
+            self._backend.close()
+        finally:
+            if self._shared is not None:
+                self._shared.close()
+
+    def flush_for_publication(self) -> None:
+        flush = getattr(self._backend, "flush_for_publication", None)
+        if callable(flush):
+            flush()
+        else:
+            self._backend.flush()
 
     def flush(self) -> None:
         flush_fn = getattr(self._backend, "flush", None)

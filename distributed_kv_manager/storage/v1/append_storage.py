@@ -8,6 +8,8 @@ v1 分层 safetensors 的追加写存储。
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import logging
 import os
 import struct
@@ -16,7 +18,7 @@ import time
 import zlib
 from collections import OrderedDict, deque
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -102,6 +104,7 @@ class RadixAppendStorage(AbstractStorage):
     ALIAS_SIZE = ALIAS_STRUCT.size
     WRITE_TIMEOUT_SECONDS = 30.0
     DATA_FILENAME = "__append__.kvlog"
+    SPLIT_READ_MIN_BYTES = 16 << 20
 
     def __init__(
         self,
@@ -119,6 +122,7 @@ class RadixAppendStorage(AbstractStorage):
         write_workers: int = 1,
         fast_crc32: bool = False,
         parallel_layer_reads: bool = False,
+        layer_read_helpers: int = 0,
     ) -> None:
         self.base_dir = base_dir
         self._payload_crc32 = _select_payload_crc32(fast_crc32 is True)
@@ -130,6 +134,17 @@ class RadixAppendStorage(AbstractStorage):
         self._max_open_files = max_open_files
         self._validate_crc = validate_crc
         self._parallel_layer_reads = parallel_layer_reads is True
+        if type(layer_read_helpers) is not int or layer_read_helpers < 0:
+            raise ValueError("radix_layer_read_helpers must be a nonnegative integer")
+        self.layer_read_helpers = layer_read_helpers if self._parallel_layer_reads else 0
+        # A separate bounded pool avoids a nested wait in the layer executor.
+        # ThreadPoolExecutor starts workers lazily, only on large file misses.
+        self._read_pool = (ThreadPoolExecutor(max_workers=self.layer_read_helpers,
+                                              thread_name_prefix="dkv-pread")
+                           if self.layer_read_helpers else None)
+        self.split_reads = 0
+        self._stream_writeback = False
+        self._writeback = None
         self._fsync_writes = fsync_writes
         self._flush_writes = bool(flush_writes)
         self._async_writes = bool(async_writes)
@@ -652,6 +667,23 @@ class RadixAppendStorage(AbstractStorage):
                     results[idx] = data
         return results
 
+    def enable_stream_writeback(self):
+        """Kick writeback on each contiguous append. Durability still requires fdatasync."""
+        fn = getattr(ctypes.CDLL(None, use_errno=True), "sync_file_range", None)
+        if fn is None:
+            return
+        fn.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        self._writeback, self._stream_writeback = fn, True
+
+    def _start_writeback(self, handle, start):
+        size = handle.tell() - start
+        if size > 0 and self._writeback(handle.fileno(), start, size, 2) != 0:
+            error = ctypes.get_errno()
+            if error not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise OSError(error, os.strerror(error))
+            self._stream_writeback = False
+
     def _write_async_group(
         self, data_file: str, records: list[_AppendRecord]
     ) -> list[_RecordInfo]:
@@ -665,8 +697,10 @@ class RadixAppendStorage(AbstractStorage):
                     self._append_record_locked(state, rec)
                     # An alias references the original payload, not its header.
                     written.append(state.index[rec.file_path])
-                # Readers using another descriptor must see the entire record.
+                # Start I/O during prefill. Never use this hint as a commit fence.
                 state.handle.flush()
+                if self._stream_writeback and not self._fsync_writes:
+                    self._start_writeback(state.handle, start)
                 if self._fsync_writes:
                     os.fsync(state.handle.fileno())
                 return written
@@ -774,9 +808,25 @@ class RadixAppendStorage(AbstractStorage):
                     positions.append((info.offset, info.crc32))
                 if not self._parallel_layer_reads:
                     return self._read_at(fd, targets, positions)
-            # preadv does not change the buffered file position. Callers
-            # have exclusive ownership of their own staging buffers.
-            return self._read_at(fd, targets, positions)
+            # Both halves use the same pinned descriptor and committed
+            # offsets. No helper touches the file cursor, LRU or CUDA state.
+            if (self._read_pool is None or len(targets) < 2
+                    or not all(t.disjoint for t in targets)
+                    or sum(t.size for t in targets) < self.SPLIT_READ_MIN_BYTES):
+                return self._read_at(fd, targets, positions)
+            mid = len(targets) // 2
+            job = self._read_pool.submit(self._read_at, fd, targets[:mid], positions[:mid])
+            try:
+                right = self._read_at(fd, targets[mid:], positions[mid:])
+            finally:
+                # Even a short read or exception in this thread must not
+                # release the handle or host buffers while preadv is active.
+                left = job.result()
+            if left != mid or right != len(targets) - mid:
+                return None
+            with self._states_cv:
+                self.split_reads += 1
+            return len(targets)
 
     def _read_at(self, fd, targets, positions) -> Optional[int]:
         for t, (offset, checksum) in zip(targets, positions, strict=True):
@@ -825,6 +875,38 @@ class RadixAppendStorage(AbstractStorage):
     def exists(self, file_path: str) -> bool:
         info = self.get_record_info(file_path)
         return info is not None and info[1] != 0
+
+    def _sync_file(self, file):
+        with self._locked_state(file, create=False) as state:
+            if state is None:
+                raise OSError("missing final log")
+            state.handle.flush()
+            os.fdatasync(state.handle.fileno())
+
+    def sync_records(self, paths) -> None:
+        """Fence complete per-layer append logs before the final manifest."""
+        for file in sorted({self._get_data_file(p) for p in paths}):
+            self._sync_file(file)
+
+    def sync_parallel(self, paths, executor):
+        """Called by the stage thread only after all append jobs drained.
+
+        Use the now-idle save pool, never the reader pool. Drain outstanding
+        syscalls even if a submission fails. No caller may publish a manifest
+        until every result has been checked.
+        """
+        files = sorted({self._get_data_file(p) for p in paths})
+        if not files:
+            raise ValueError("empty final log set")
+        jobs = []
+        try:
+            for file in files:
+                jobs.append(executor.submit(self._sync_file, file))
+        finally:
+            wait(jobs)
+        for job in jobs:
+            job.result()
+        return len(files)
 
     def flush(self) -> None:
         if self._async_writes:
@@ -875,6 +957,9 @@ class RadixAppendStorage(AbstractStorage):
             for state in self._states.values():
                 state.close()
             self._states.clear()
+        # No reader can still be submitting work after the last pin drained.
+        if self._read_pool is not None:
+            self._read_pool.shutdown(wait=True)
 
     def delete(self, file_path: str) -> bool:
         self._flush_async_writes_for_read()

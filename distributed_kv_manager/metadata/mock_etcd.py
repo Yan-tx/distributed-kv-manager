@@ -60,6 +60,21 @@ class MockEtcd3Client:
         with self._connect() as conn:
             conn.executemany("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", pairs)
 
+    def get_branch_candidates(self, starts, limit=1):
+        if self._use_memory:
+            with self._lock:
+                keys = sorted(self._store)
+                return [(k, self._store[k]) for lo in starts
+                        for k in [k for k in keys if lo <= k < lo+"g"][:limit]]
+        rows = []
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            for lo in starts:
+                rows.extend(conn.execute(
+                    "SELECT k,v FROM kv WHERE k>=? AND k<? ORDER BY k LIMIT ?",
+                    (lo, lo+"g", limit)))
+        return rows
+
     def get_many(self, keys: list[str]) -> list[bytes | None]:
         """One bounded query, preserving duplicate keys, order and misses."""
         if not keys:
