@@ -46,6 +46,11 @@ def engine(tmp_path, monkeypatch):
             cache_config=SimpleNamespace(block_size=16),
             kv_transfer_config=SimpleNamespace(config_path=str(path)),
         )
+        if overrides.get("v1_overlap_save") is True:
+            cfg.cache_config.enable_prefix_caching = False
+            cfg.model_config = SimpleNamespace(enforce_eager=True)
+            cfg.parallel_config = SimpleNamespace(world_size=1)
+            cfg.scheduler_config = SimpleNamespace(async_scheduling=False)
         core = V1KVEngineImpl(cfg, KVConnectorRole.WORKER)
         layered = core._v1_storage._backend._backend
         try:

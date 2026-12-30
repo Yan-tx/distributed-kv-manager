@@ -16,7 +16,8 @@ class Source:
     pages: tuple[int, ...]
 
 
-def supported(config):
+def supported(config, *, direct=False, context_draft=False):
+    from .continuation import supported as can_verify
     sched = getattr(config, "scheduler_config", None)
     cache = getattr(config, "cache_config", None)
     parallel = getattr(config, "parallel_config", None)
@@ -25,13 +26,14 @@ def supported(config):
     return (
         (not callable(get_window) or get_window() is None)
         and getattr(sched, "async_scheduling", None) is False
-        and getattr(cache, "enable_prefix_caching", None) is False
+        and getattr(cache, "enable_prefix_caching", None) is direct
         and getattr(parallel, "world_size", None) == 1
         and getattr(model, "sliding_window", None) is None
         and not getattr(getattr(model, "hf_config", None), "use_sliding_window", False)
         and not getattr(model, "is_encoder_decoder", False)
         and not getattr(config, "lora_config", None)
-        and not getattr(config, "speculative_config", None)
+        and (not getattr(config, "speculative_config", None)
+             or (context_draft and direct and can_verify(config.speculative_config)))
     )
 
 
